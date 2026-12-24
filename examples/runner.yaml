@@ -1,0 +1,31 @@
+backend: tart
+max_concurrent_jobs: 1
+# Use the same work_dir in every listener on the host to share the job slot.
+work_dir: "/Users/YOUR_USER/Library/Application Support/LocalActionsRunner"
+gh_path: /opt/homebrew/bin/gh
+# gh_token_file: "/Users/YOUR_USER/Library/Application Support/LocalActionsRunner/managed/github-token"
+
+resources:
+  vcpus: 12
+  memory_mib: 8192
+
+repositories:
+  - repo: OWNER/FIRST_REPO
+    scale_set: local-mac-scale
+  - repo: OWNER/SECOND_REPO
+    scale_set: local-mac-scale
+
+tart:
+  base_vm: gha-tahoe-base
+  script_path: "/Users/YOUR_USER/Library/Application Support/LocalActionsRunner/managed/mac-runner.sh"
+  vm_timeout: 7h
+  # blocked_ipv4_cidrs: [203.0.113.0/24]  # Replace with your additional LAN or VPN ranges.
+  # Set runner_version and runner_sha256 together to update the macOS ARM64 Runner.
+
+# For Linux, set backend: qemu, work_dir: /var/lib/gha-runner
+# and gh_path: /usr/bin/gh (or the path on that host). Change each scale_set
+# to match the Linux workflows.
+qemu:
+  base_image: /var/lib/local-actions-images/runner-linux-v1.qcow2
+  job_timeout: 6h
+  # firmware: /usr/share/AAVMF/AAVMF_CODE.fd  # Required on arm64.
