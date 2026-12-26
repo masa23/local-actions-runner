@@ -22,11 +22,16 @@ ip() { unexpected ip "$@"; }
 nft() { unexpected nft "$@"; }
 nsenter() { unexpected nsenter "$@"; }
 sysctl() { unexpected sysctl "$@"; }
+tc() { unexpected tc "$@"; }
 
 source "$1"
 fixture=$2 fault=$3
 state=$fixture/state
 netns_path=$fixture/netns
+configure_slots 1
+tap=${slot_taps[0]}
+guest_subnet=${slot_subnets[0]}
+guest_gateway=${slot_gateways[0]}
 
 id() { printf '1001\n'; }
 stat() { printf '1\n'; }
@@ -82,9 +87,19 @@ runner_net() {
         "ip addr add $transit_vm/30 dev $vm_link" | \
         "ip addr add $guest_gateway/30 dev $tap" | \
         "ip link set lo up" | \
-        "ip link set $tap up" | \
         "ip link set $vm_link up" | \
         "ip route add default via $transit_host dev $vm_link") ;;
+        "ip link set $tap up") [[ -s "$netns_path/ingress.rules" ]] ;;
+        "tc -batch -")
+            cat > "$netns_path/ingress.rules"
+            if [[ "$fault" == ingress-guard ]]; then
+                return 57
+            fi
+            ;;
+        "tc -j filter show dev $tap ingress")
+            [[ -s "$netns_path/ingress.rules" ]]
+            printf '[{"kind":"flower"},{"kind":"matchall"}]\n'
+            ;;
         "nft --check -f $state/setup."*/runner.nft) [[ -s "$4" ]] ;;
         "nft -f $state/setup."*/runner.nft)
             if [[ "$fault" == guest-firewall ]]; then
@@ -99,7 +114,7 @@ runner_net() {
 
 check_topology() {
     local file
-    for file in uid uplink gateway routes host-firewall runner-firewall; do
+    for file in "${topology_files[@]}"; do
         [[ -s "$1/$file" ]] || fail "Missing fixture topology data: $file"
     done
 }
@@ -141,3 +156,29 @@ run_setup "$firewall_fixture" none
 [[ -f "$firewall_fixture/netns/runner.nft" && "$(<"$firewall_fixture/state/uid")" == 1001 ]]
 
 printf 'QEMU network rollback and retry passed.\n'
+
+ingress_fixture=$test_dir/ingress
+mkdir -p -- "$ingress_fixture/state"
+expect_setup_failure "$ingress_fixture" ingress-guard 57
+[[ ! -e "$ingress_fixture/host.nft" && ! -e "$ingress_fixture/state/runner-ingress" ]]
+run_setup "$ingress_fixture" none
+[[ -s "$ingress_fixture/state/runner-ingress" ]]
+printf 'QEMU TAP stays down until the ingress guard has been installed.\n'
+
+(
+    source "$helper"
+    configure_slots 4
+    [[ "${slot_subnets[*]}" == '198.18.0.0/30 198.18.0.4/30 198.18.0.8/30 198.18.0.12/30' ]]
+    rules=$(write_rules runner_net "$vm_link" "$transit_host" '198.18.0.0/15, 10.0.0.0/8')
+    for slot in "${!slot_taps[@]}"; do
+        tap=${slot_taps[slot]}
+        guest=${slot_guests[slot]}
+        [[ "$rules" == *"iifname \"$tap\" ip saddr != { $guest } drop"* ]]
+        [[ "$rules" == *"oifname \"$tap\" ip daddr { $guest } ct state { established, related } accept"* ]]
+        guard=$(write_ingress_guard "$tap" "$guest" "${slot_gateways[slot]}" '198.18.0.0/15' '10.0.0.0/8')
+        [[ "$guard" == *"pref 2 protocol ip flower skip_hw dst_ip 198.18.0.0/15 action drop"* ]]
+        [[ "$guard" == *"pref 4 protocol ip flower skip_hw src_ip $guest action pass"* ]]
+        [[ "$guard" == *"pref 5 protocol all matchall skip_hw action drop"* ]]
+    done
+    printf 'QEMU slot subnets and per-TAP rules passed.\n'
+)

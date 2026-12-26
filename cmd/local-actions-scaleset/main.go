@@ -236,14 +236,14 @@ func listen(ctx context.Context, repo, name, labels string, s *scaler) error {
 	defer disconnect()
 	s.messages = make(messageAcks)
 	if s.setID != set.ID || !strings.EqualFold(s.repo, setup.repo) {
-		s.acquiredOffer = jobIdentity{}
+		s.acquiredOffers = nil
 	}
 	s.provisioner = provisioner{repo: setup.repo, config: cfg, setID: set.ID}
 	s.session = session
 	s.sessionCtx = sessionCtx
 	s.offers = nil
-	if s.active != nil {
-		s.active.idleSince = time.Time{}
+	for _, worker := range s.workers {
+		worker.idleSince = time.Time{}
 	}
 	return s.poll(ctx, name)
 }
@@ -280,6 +280,7 @@ type worker struct {
 	name        string
 	sessionCtx  context.Context
 	offerID     jobIdentity
+	runID       int64
 	assignment  *jobOffer
 	acquired    <-chan struct{}
 	jitReady    <-chan struct{}
@@ -302,8 +303,8 @@ type scaler struct {
 	provisioner
 	session        listener.Client
 	sessionCtx     context.Context
-	active         *worker
-	acquiredOffer  jobIdentity
+	workers        []*worker
+	acquiredOffers map[int64]jobIdentity
 	offers         []jobOffer
 	messages       messageAcks
 	admission      *jobAdmission
@@ -321,17 +322,20 @@ func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMess
 	if message != nil {
 		s.updateOffers(message)
 	}
-	if err := s.observeWorker(message); err != nil {
+	if err := s.observeWorkers(message); err != nil {
 		return err
 	}
-	if s.active != nil {
-		if s.idleGraceExpired() {
-			s.active.cancel()
+	for _, worker := range s.workers {
+		if worker.prepared && !worker.idleSince.IsZero() && time.Since(worker.idleSince) >= 90*time.Second {
+			worker.cancel()
 		}
+	}
+	limit := max(1, s.config.MaxConcurrentJobs)
+	if len(s.workers) >= limit {
 		return nil
 	}
 	if len(s.offers) == 0 {
-		if message != nil {
+		if message != nil && len(s.workers) == 0 {
 			stats := message.Statistics
 			if stats != nil && stats.TotalAssignedJobs <= stats.TotalRunningJobs {
 				s.warnedUnknown = false
@@ -347,22 +351,34 @@ func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMess
 		return nil
 	}
 	defer s.admission.active.Done()
-	// Recover known assignments before trying to acquire another offer.
-	idx := slices.IndexFunc(s.offers, func(offer jobOffer) bool { return !offer.acquire })
-	if idx == -1 {
-		idx = 0
+	for len(s.workers) < limit && len(s.offers) > 0 {
+		// Recover known assignments before trying to acquire another offer.
+		idx := slices.IndexFunc(s.offers, func(offer jobOffer) bool {
+			return !offer.acquire && s.canStartOffer(offer)
+		})
+		if idx == -1 {
+			idx = slices.IndexFunc(s.offers, s.canStartOffer)
+		}
+		if idx == -1 {
+			break
+		}
+		offer := s.offers[idx]
+		s.offers = slices.Delete(s.offers, idx, idx+1)
+		s.startWorker(ctx, offer)
 	}
-	offer := s.offers[idx]
-	s.offers = slices.Delete(s.offers, idx, idx+1)
-	s.startWorker(ctx, offer)
 	return nil
 }
 
-func (s *scaler) observeWorker(message *scaleset.RunnerScaleSetMessage) error {
-	w := s.active
-	if w == nil {
-		return nil
+func (s *scaler) observeWorkers(message *scaleset.RunnerScaleSetMessage) error {
+	// Observe from the end so removing a completed worker leaves earlier indexes valid.
+	var result error
+	for i := len(s.workers) - 1; i >= 0; i-- {
+		result = errors.Join(result, s.observeWorker(s.workers[i], message))
 	}
+	return result
+}
+
+func (s *scaler) observeWorker(w *worker, message *scaleset.RunnerScaleSetMessage) error {
 	s.rememberAcquisition(w)
 	select {
 	case <-w.jitReady:
@@ -372,7 +388,7 @@ func (s *scaler) observeWorker(message *scaleset.RunnerScaleSetMessage) error {
 	default:
 	}
 	if message != nil {
-		s.observeJobEvents(message)
+		s.observeJobEvents(w, message)
 	}
 	select {
 	case err := <-w.done:
@@ -386,8 +402,11 @@ func (s *scaler) rememberAcquisition(w *worker) {
 	select {
 	case <-w.acquired:
 		w.acquired = nil
-		if !w.handled {
-			s.acquiredOffer = w.offerID
+		if !w.handled && w.offerID.requestID > 0 {
+			if s.acquiredOffers == nil {
+				s.acquiredOffers = make(map[int64]jobIdentity)
+			}
+			s.acquiredOffers[w.offerID.requestID] = w.offerID
 		}
 	default:
 	}
@@ -416,7 +435,7 @@ func (s *scaler) finishWorker(w *worker, err error) error {
 		// worker that never acquired it.
 		err = errOfferUnconfirmed
 	}
-	return s.workerExited(err)
+	return s.workerExited(w, err)
 }
 
 func (s *scaler) hasPendingOffer(id jobIdentity) bool {
@@ -428,8 +447,7 @@ func (s *scaler) hasPendingOffer(id jobIdentity) bool {
 	return false
 }
 
-func (s *scaler) observeJobEvents(message *scaleset.RunnerScaleSetMessage) {
-	w := s.active
+func (s *scaler) observeJobEvents(w *worker, message *scaleset.RunnerScaleSetMessage) {
 	for _, job := range message.JobStartedMessages {
 		if job != nil && job.RunnerName == w.name {
 			w.started = true
@@ -493,8 +511,8 @@ func (s *scaler) updateOffers(message *scaleset.RunnerScaleSetMessage) {
 		if job.WorkflowRunID <= 0 || (id.requestID <= 0 && (acquire || id.jobID == "")) {
 			return
 		}
-		if acquire && id.requestID == s.acquiredOffer.requestID {
-			id = id.withAliases(s.acquiredOffer)
+		if acquired, ok := s.acquiredOffers[id.requestID]; acquire && ok {
+			id = id.withAliases(acquired)
 			acquire = false
 		}
 		id = s.knownJobIdentity(id)
@@ -503,7 +521,7 @@ func (s *scaler) updateOffers(message *scaleset.RunnerScaleSetMessage) {
 			return
 		}
 		offer := jobOffer{identity: id, workflowRunID: job.WorkflowRunID, acquire: acquire}
-		if w := s.active; w != nil && w.offerID.matches(id) {
+		if w := s.workerFor(id); w != nil {
 			w.offerID = w.offerID.withAliases(id)
 			offer.identity = w.offerID
 			s.offers = mergeRelatedOffers(s.offers, &offer)
@@ -544,8 +562,15 @@ func (s *scaler) updateOffers(message *scaleset.RunnerScaleSetMessage) {
 
 // A later event can be the first one to carry both identifiers for a job.
 func (s *scaler) knownJobIdentity(id jobIdentity) jobIdentity {
-	if w := s.active; w != nil && w.offerID.matches(id) {
-		id = id.withAliases(w.offerID)
+	for _, worker := range s.workers {
+		if worker.offerID.matches(id) {
+			id = id.withAliases(worker.offerID)
+		}
+	}
+	for _, acquired := range s.acquiredOffers {
+		if acquired.matches(id) {
+			id = id.withAliases(acquired)
+		}
 	}
 	for _, offer := range s.offers {
 		if offer.identity.matches(id) {
@@ -557,13 +582,17 @@ func (s *scaler) knownJobIdentity(id jobIdentity) jobIdentity {
 
 func (s *scaler) confirmOffer(id jobIdentity) {
 	s.messages.resolve(id)
-	if s.acquiredOffer.matches(id) {
-		s.acquiredOffer = jobIdentity{}
+	for request, acquired := range s.acquiredOffers {
+		if acquired.matches(id) {
+			delete(s.acquiredOffers, request)
+		}
 	}
-	if w := s.active; w != nil && w.offerID.matches(id) {
-		w.offerID = w.offerID.withAliases(id)
-		w.assignment = nil
-		w.handled = true
+	for _, worker := range s.workers {
+		if worker.offerID.matches(id) {
+			worker.offerID = worker.offerID.withAliases(id)
+			worker.assignment = nil
+			worker.handled = true
+		}
 	}
 	s.offers = slices.DeleteFunc(s.offers, func(offer jobOffer) bool { return offer.identity.matches(id) })
 }
@@ -587,8 +616,40 @@ func (o jobOffer) preferAssignment(other jobOffer) jobOffer {
 	return o
 }
 
-func (s *scaler) idleGraceExpired() bool {
-	return s.active != nil && s.active.prepared && !s.active.idleSince.IsZero() && time.Since(s.active.idleSince) >= 90*time.Second
+func (s *scaler) workerFor(id jobIdentity) *worker {
+	for _, worker := range s.workers {
+		if worker.offerID.matches(id) {
+			return worker
+		}
+	}
+	return nil
+}
+
+// An assigned job can carry only the opaque ID while its available offer
+// carries only the request ID. Until those IDs can be linked or distinguished,
+// only one side of that pair can provision a runner for the same workflow run.
+func (s *scaler) canStartOffer(offer jobOffer) bool {
+	id := offer.identity
+	if id.requestID > 0 && id.jobID != "" {
+		return true
+	}
+	for _, worker := range s.workers {
+		if worker.runID != offer.workflowRunID {
+			continue
+		}
+		if (id.requestID <= 0 && worker.offerID.jobID == "") ||
+			(id.jobID == "" && worker.offerID.requestID <= 0) {
+			return false
+		}
+	}
+	if id.requestID <= 0 {
+		// If both forms are queued, start the numeric offer first. The
+		// opaque assignment can still be used if acquisition is declined.
+		return !slices.ContainsFunc(s.offers, func(other jobOffer) bool {
+			return other.workflowRunID == offer.workflowRunID && other.identity.jobID == ""
+		})
+	}
+	return true
 }
 
 func (s *scaler) startWorker(ctx context.Context, offer jobOffer) {
@@ -599,8 +660,8 @@ func (s *scaler) startWorker(ctx context.Context, offer jobOffer) {
 	stopDisconnect := context.AfterFunc(s.sessionCtx, cancelPending)
 	done := make(chan error, 1)
 	acquired, jitReady := make(chan struct{}), make(chan struct{})
-	s.active = &worker{name: name, sessionCtx: s.sessionCtx, offerID: offer.identity,
-		cancel: cancel, done: done, acquired: acquired, jitReady: jitReady}
+	s.workers = append(s.workers, &worker{name: name, sessionCtx: s.sessionCtx, offerID: offer.identity,
+		runID: offer.workflowRunID, cancel: cancel, done: done, acquired: acquired, jitReady: jitReady})
 	// Scale still holds an admission while the worker takes its own reference.
 	provisioner, session := s.provisioner, s.session
 	s.admission.active.Go(func() {
@@ -611,35 +672,45 @@ func (s *scaler) startWorker(ctx context.Context, offer jobOffer) {
 	})
 }
 
-func waitForRunnerSlot(ctx context.Context, work string) (*os.File, error) {
-	lock, err := os.OpenFile(filepath.Join(work, "runner-slot.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, fmt.Errorf("open shared runner lock: %w", err)
-	}
+type runnerSlot struct {
+	*os.File
+	index int
+}
+
+func waitForRunnerSlot(ctx context.Context, work string, count int) (runnerSlot, error) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return lock, nil
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+		for index := range count {
+			name := "runner-slot.lock"
+			if index > 0 {
+				name = fmt.Sprintf("runner-slot-%d.lock", index)
+			}
+			lock, err := os.OpenFile(filepath.Join(work, name), os.O_CREATE|os.O_RDWR, 0600)
+			if err != nil {
+				return runnerSlot{}, fmt.Errorf("open shared runner lock: %w", err)
+			}
+			err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if err == nil {
+				return runnerSlot{File: lock, index: index}, nil
+			}
 			lock.Close()
-			return nil, fmt.Errorf("lock shared runner slot: %w", err)
+			if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+				return runnerSlot{}, fmt.Errorf("lock shared runner slot: %w", err)
+			}
 		}
 		select {
 		case <-ctx.Done():
 		case <-ticker.C:
 		}
 	}
-	lock.Close()
-	return nil, ctx.Err()
+	return runnerSlot{}, ctx.Err()
 }
 
 func (s provisioner) runWorker(ctx, pendingCtx context.Context, name string,
 	offer jobOffer, session listener.Client, acquired, jitReady chan<- struct{},
 ) error {
-	slot, err := waitForRunnerSlot(pendingCtx, s.config.WorkDir)
+	slot, err := waitForRunnerSlot(pendingCtx, s.config.WorkDir, max(1, s.config.MaxConcurrentJobs))
 	if err != nil {
 		if pendingCtx.Err() != nil {
 			return errOfferInterrupted
@@ -716,7 +787,7 @@ func (s provisioner) runWorker(ctx, pendingCtx context.Context, name string,
 	return nil
 }
 
-func (cfg config) runVM(ctx context.Context, repo, jit string, slot *os.File) error {
+func (cfg config) runVM(ctx context.Context, repo, jit string, slot runnerSlot) error {
 	if cfg.Backend == "qemu" {
 		return cfg.runQEMU(ctx, jit, slot)
 	}
@@ -740,7 +811,7 @@ func (cfg config) runVM(ctx context.Context, repo, jit string, slot *os.File) er
 			fmt.Sprintf("LOCAL_ACTIONS_MEMORY_MIB=%d", cfg.Resources.MemoryMiB))
 	}
 	// Keep the slot locked while the provisioner cleans up, even if this listener exits.
-	cmd.ExtraFiles = []*os.File{slot}
+	cmd.ExtraFiles = []*os.File{slot.File}
 	cmd.Stdin = strings.NewReader(jit + "\n")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -772,12 +843,12 @@ func (s provisioner) removeAbortedRunner(client *scaleset.Client, name string) {
 	}
 }
 
-func (s *scaler) workerExited(err error) error {
-	if s.active.finishTimer != nil {
-		s.active.finishTimer.Stop()
+func (s *scaler) workerExited(w *worker, err error) error {
+	if w.finishTimer != nil {
+		w.finishTimer.Stop()
 	}
-	s.active.cancel()
-	s.active = nil
+	w.cancel()
+	s.workers = slices.DeleteFunc(s.workers, func(candidate *worker) bool { return candidate == w })
 	if errors.Is(err, errOfferDeclined) || errors.Is(err, errOfferUnavailable) ||
 		errors.Is(err, errOfferInterrupted) || errors.Is(err, context.Canceled) {
 		return nil
@@ -789,15 +860,16 @@ func (s *scaler) workerExited(err error) error {
 	return nil
 }
 
-func (s *scaler) stopWorker() {
-	if s.active == nil {
-		return
+func (s *scaler) stopWorkers() {
+	for _, worker := range s.workers {
+		if worker.finishTimer != nil {
+			worker.finishTimer.Stop()
+		}
+		worker.cancel()
 	}
-	if s.active.finishTimer != nil {
-		s.active.finishTimer.Stop()
+	for _, worker := range s.workers {
+		<-worker.done
+		log.Printf("%s: runner VM shutdown requested", s.repo)
 	}
-	s.active.cancel()
-	<-s.active.done
-	s.active = nil
-	log.Printf("%s: runner VM shutdown requested", s.repo)
+	s.workers = nil
 }

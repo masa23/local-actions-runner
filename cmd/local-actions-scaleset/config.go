@@ -57,6 +57,7 @@ var (
 )
 
 const tartProvisionerCapability = "local-actions-tart-provisioner-v1\n"
+const maxQEMUSlots = 4
 
 func loadConfig(path, work string) (config, error) {
 	cfg := config{Backend: "tart", MaxConcurrentJobs: 1, WorkDir: work, GHPath: "/opt/homebrew/bin/gh"}
@@ -93,8 +94,11 @@ func loadConfig(path, work string) (config, error) {
 	if cfg.Backend != "tart" && cfg.Backend != "qemu" {
 		return cfg, errors.New("backend must be tart or qemu")
 	}
-	if cfg.MaxConcurrentJobs != 1 {
-		return cfg, errors.New("max_concurrent_jobs must be 1")
+	if cfg.Backend == "tart" && cfg.MaxConcurrentJobs != 1 {
+		return cfg, errors.New("max_concurrent_jobs must be 1 for Tart")
+	}
+	if cfg.Backend == "qemu" && (cfg.MaxConcurrentJobs < 1 || cfg.MaxConcurrentJobs > maxQEMUSlots) {
+		return cfg, fmt.Errorf("max_concurrent_jobs must be between 1 and %d for QEMU", maxQEMUSlots)
 	}
 	if !filepath.IsAbs(cfg.WorkDir) || strings.ContainsAny(cfg.WorkDir, ",\n\r") {
 		return cfg, errors.New("work_dir must be an absolute path without commas or line breaks")

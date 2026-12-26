@@ -8,7 +8,7 @@
 | --- | --- |
 | バックエンド | Apple Silicon Mac の Tart、または Linux の QEMU/KVM。YAML の `backend` で選択 |
 | リポジトリ | 1プロセスで `repositories` に列挙した非公開リポジトリを監視 |
-| 同時実行 | リポジトリ合計で1ジョブ。各コントローラーが同じローカル `work_dir` を使うと、`runner-slot.lock` を共有 |
+| 同時実行 | リポジトリ合計で Tart は1ジョブ、QEMU は `max_concurrent_jobs` で1〜4ジョブ。ホスト内のコントローラーは同じローカル `work_dir` とスロット構成を共有 |
 | VM の既定値 | 12 vCPU・8 GiB（8192 MiB）。YAML の `resources` で変更可能 |
 | ディスク | Tart はベース VM の APFS クローン、QEMU は読み取り専用ベース QCOW2 に対するジョブ専用オーバーレイ |
 | 設定の反映 | `SIGHUP` で再読込。実行中のジョブと VM の後片付けが終わってから、候補設定の全リポジトリの初回ポーリング応答を最大3分待機。失敗または時間切れの場合は旧設定で監視を再開 |
@@ -50,7 +50,7 @@ go build -trimpath -o ./local-actions-scaleset ./cmd/local-actions-scaleset
 
 コントローラー専用の Fine-grained personal access token を作成し、アクセス対象を `repositories` に指定する非公開リポジトリに絞ります。リポジトリ権限はワークフロー参照に `Actions: Read-only`、Runner 登録に `Administration: Read and write` を使います。トークンの有効期限と更新手順も決めてください。 [トークンを作成する手順](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token) · [Runner 登録に必要な権限](https://docs.github.com/en/rest/actions/self-hosted-runners#create-a-registration-token-for-a-repository)
 
-Fine-grained PAT の Resource owner は個人または組織のどちらか1つです。所有者が異なるリポジトリは、所有者ごとのトークンと設定でコントローラーを分けます。同じホストで同時1ジョブの制限を共有する場合は、各コントローラーに同じローカル `work_dir` を指定します。組織のポリシーで承認が必要なトークンは、承認後に使用します。 [Fine-grained PAT の制約](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens)
+Fine-grained PAT の Resource owner は個人または組織のどちらか1つです。所有者が異なるリポジトリは、所有者ごとのトークンと設定でコントローラーを分けます。同じホストで同時実行の上限を共有する場合は、各コントローラーに同じローカル `work_dir` と同じ台数を指定します。組織のポリシーで承認が必要なトークンは、承認後に使用します。 [Fine-grained PAT の制約](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens)
 
 トークンはコントローラーのアカウントが所有するモード `0600` のローカルファイルに1行で保存し、`gh_token_file` に絶対パスを指定します。YAML にはファイル名だけを記載します。トークンファイルは Git の作業ツリー、ゲスト、配布物の外に置きます。設定済みの GitHub CLI 認証を使う場合は `gh_token_file` を省略できます。
 
@@ -196,9 +196,13 @@ printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' |
 gha-runner ALL=(root) NOPASSWD: /usr/local/sbin/local-actions-qemu-network check
 ```
 
-ヘルパーは、指定した uplink に IPv4 のデフォルトゲートウェイが1つあることを前提に、`gha-qemu` 名前空間と専用 TAP を構成します。使用するサブネットは `198.18.0.0/30` と `198.19.0.0/30` です。既存のネットワークと重複しないホストを使います。ホストの経路に現れない LAN・VPN の公開 IPv4 範囲は、`setup` の uplink 引数に続けて CIDR で指定します。
+ヘルパーは、指定した uplink に IPv4 のデフォルトゲートウェイが1つあることを前提に、`gha-qemu` 名前空間とスロット別の TAP を構成します。2 台以上を許可する場合は、ネットワークユニットの `setup` に `--slots 4` など、`max_concurrent_jobs` に合わせた台数を渡します。各ゲストは `198.18.0.0/30` から順に異なるサブネットを使い、ホストとの接続には `198.19.0.0/30` を使います。ホストの経路に現れない LAN・VPN の公開 IPv4 範囲は、オプションの後ろに CIDR で指定します。
 
 ホスト側と名前空間側の両方で nftables を使い、ホスト・プライベート網・指定 LAN への接続、IPv6、新規着信を遮断します。外向きは公開 IPv4 宛ての HTTPS と指定リゾルバーへの DNS を許可します。ホストに別の転送フィルターがある場合は、許可する転送経路をそちらにも反映してください。QEMU は停止状態で起動し、両方のネットワーク設定を検証してからゲスト CPU を開始します。実行中の再検証に失敗した場合は VM を停止します。
+
+各 TAP には `tc` の ingress フィルターも設置します。nftables の規則が消えても、ゲストの送信元アドレスを制限し、他のスロットや遮断対象のネットワーク宛てのパケットを TAP で遮断します。複数スロットではこのフィルターを検証できる版のヘルパーが必要です。既存環境を更新する場合はジョブ終了後にコントローラーを停止し、バイナリとヘルパーを同時に更新してから、Runner 専用ネットワークを再構成します。
+
+Linux で入口フィルターを実カーネルで検証するには、`iproute2`、`iputils-ping`、`nftables`、`jq` がある環境で `sudo bash tests/qemu-network-ingress.sh` を実行します。試験用インターフェースと規則は、コマンドが作る一時的なネットワーク名前空間に置かれます。
 
 ### Linux ゲストイメージ
 
@@ -207,6 +211,15 @@ gha-runner ALL=(root) NOPASSWD: /usr/local/sbin/local-actions-qemu-network check
 3. [qemu-guest-runner.sh](scripts/qemu-guest-runner.sh) をゲストの `/usr/local/libexec/local-actions-guest-runner` に root 所有・モード `0755` で配置します。
 4. ゲスト NIC は MAC `52:54:00:47:48:41`、IPv4 `198.18.0.2/30`、ゲートウェイ `198.18.0.1` を使います。DNS を `1.1.1.1` と `9.9.9.9` に設定し、自動 IPv6 設定を無効にします。systemd-networkd を使う場合は、下の例をゲストの `/etc/systemd/network/20-local-actions.network` に保存し、systemd-networkd と対応する DNS リゾルバーを有効にします。
 5. ゲストの `/etc/udev/rules.d/70-local-actions-jit.rules` と systemd ユニットを次のように作り、サービスを有効化します。イメージを停止し、ホスト側ではコントローラーから読み取り専用にします。
+
+複数の QEMU スロットを使う場合は、ベースイメージに次の MAC アドレスと IPv4 の組み合わせを設定します。QEMU がスロットの MAC を指定し、その MAC の設定だけがゲスト内で適用されます。
+
+| スロット | MAC | IPv4 | ゲートウェイ |
+| --- | --- | --- | --- |
+| 1 | `52:54:00:47:48:41` | `198.18.0.2/30` | `198.18.0.1` |
+| 2 | `52:54:00:47:48:42` | `198.18.0.6/30` | `198.18.0.5` |
+| 3 | `52:54:00:47:48:43` | `198.18.0.10/30` | `198.18.0.9` |
+| 4 | `52:54:00:47:48:44` | `198.18.0.14/30` | `198.18.0.13` |
 
 ```ini
 [Match]
