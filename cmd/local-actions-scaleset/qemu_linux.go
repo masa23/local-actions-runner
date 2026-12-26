@@ -68,6 +68,8 @@ func (cfg config) checkQEMUPlatform() error {
 }
 
 func (cfg config) qemuArgs(machine, overlay, socket, monitor string, slot int) []string {
+	// Keep the original addresses and carry into the next octet for larger slot pools.
+	mac := 0x474841 + slot
 	args := []string{
 		"-machine", machine + ",accel=kvm", "-cpu", "host",
 		"-smp", strconv.Itoa(cfg.Resources.VCPUs),
@@ -77,7 +79,7 @@ func (cfg config) qemuArgs(machine, overlay, socket, monitor string, slot int) [
 		"-serial", "stdio",
 		"-drive", "if=virtio,format=qcow2,file=" + overlay,
 		"-netdev", fmt.Sprintf("tap,id=runner-net,ifname=gha-qemu%d,script=no,downscript=no", slot),
-		"-device", fmt.Sprintf("virtio-net-pci,netdev=runner-net,mac=52:54:00:47:48:%02x", 0x41+slot),
+		"-device", fmt.Sprintf("virtio-net-pci,netdev=runner-net,mac=52:54:00:%02x:%02x:%02x", mac>>16, mac>>8&0xff, mac&0xff),
 		"-chardev", "socket,id=runner-jit,path=" + socket,
 		"-device", "virtio-serial-pci",
 		"-device", "virtserialport,chardev=runner-jit,name=org.localactions.jit",
@@ -129,7 +131,7 @@ func validateQEMUNetworkReport(output string, required int) error {
 		return fmt.Errorf("QEMU network helper must report the %s TAP isolation capability for %d slots", qemuIngressGuardVersion, required)
 	}
 	count, err := strconv.Atoi(fields[0])
-	if err != nil || count < required || count > maxQEMUSlots {
+	if err != nil || count < required {
 		return fmt.Errorf("QEMU network reports %q slots, configuration requires %d", fields[0], required)
 	}
 	return nil

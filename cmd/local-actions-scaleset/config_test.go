@@ -20,9 +20,14 @@ func TestLoadRunnerConfig(t *testing.T) {
 	file := filepath.Join(dir, "runner.yaml")
 	for _, tc := range []struct {
 		name, text, backend, wantError string
+		jobs                           int
 	}{
 		{name: "Tart", backend: "tart", text: "backend: tart\n"},
 		{name: "QEMU", backend: "qemu", text: "backend: qemu\nqemu:\n  base_image: /images/base.qcow2\n"},
+		{name: "QEMU with 5 jobs", backend: "qemu", jobs: 5, text: "backend: qemu\nmax_concurrent_jobs: 5\nqemu:\n  base_image: /images/base.qcow2\n"},
+		{name: "QEMU with 10 jobs", backend: "qemu", jobs: 10, text: "backend: qemu\nmax_concurrent_jobs: 10\nqemu:\n  base_image: /images/base.qcow2\n"},
+		{name: "QEMU with more than 10 jobs", backend: "qemu", jobs: 16, text: "backend: qemu\nmax_concurrent_jobs: 16\nqemu:\n  base_image: /images/base.qcow2\n"},
+		{name: "QEMU with non-positive slots", text: "backend: qemu\nmax_concurrent_jobs: 0\n", wantError: "must be positive"},
 		{name: "Unknown network override", text: "allow_lan: true\n", wantError: "field allow_lan not found"},
 		{name: "Relative GitHub token path", text: "gh_token_file: github-token\n", wantError: "gh_token_file must be an absolute path"},
 		{name: "Additional routed IPv4 network", backend: "tart", text: "tart:\n  blocked_ipv4_cidrs: [203.0.113.0/24]\n"},
@@ -50,7 +55,7 @@ func TestLoadRunnerConfig(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || cfg.Backend != tc.backend || cfg.MaxConcurrentJobs != 1 ||
+			if err != nil || cfg.Backend != tc.backend || cfg.MaxConcurrentJobs != max(1, tc.jobs) ||
 				cfg.Resources.VCPUs != 12 || cfg.Resources.MemoryMiB != 8192 {
 				t.Fatalf("unexpected config: %+v, %v", cfg, err)
 			}

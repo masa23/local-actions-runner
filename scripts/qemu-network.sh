@@ -9,6 +9,8 @@ table=gha_qemu
 state=/run/local-actions-qemu
 transit_host=198.19.0.1
 transit_vm=198.19.0.2
+# Each slot uses a /30 in 198.18.0.0/16, separate from the transit network.
+guest_slot_capacity=$((1 << (30 - 16)))
 topology_files=(uid uplink gateway routes host-firewall runner-firewall slots runner-ingress)
 
 fail() {
@@ -20,18 +22,46 @@ host_net() { nsenter --net=/proc/1/ns/net -- "$@"; }
 runner_net() { nsenter --net="$netns_path" -- "$@"; }
 
 configure_slots() {
-    local count=$1 slot offset
-    [[ "$count" =~ ^[1-4]$ ]] || fail "Runner slot count must be between 1 and 4."
+    local count=$1 slot offset prefix
+    [[ "$count" =~ ^[1-9][0-9]{0,4}$ ]] && (( count <= guest_slot_capacity )) ||
+        fail "Runner slot count must fit in the guest network (1 to $guest_slot_capacity)."
     slot_taps=()
     slot_subnets=()
     slot_gateways=()
     slot_guests=()
     for ((slot=0; slot<count; slot++)); do
         offset=$((slot * 4))
+        prefix="198.18.$((offset >> 8))"
+        offset=$((offset & 255))
         slot_taps+=("gha-qemu$slot")
-        slot_subnets+=("198.18.0.$offset/30")
-        slot_gateways+=("198.18.0.$((offset+1))")
-        slot_guests+=("198.18.0.$((offset+2))")
+        slot_subnets+=("$prefix.$offset/30")
+        slot_gateways+=("$prefix.$((offset+1))")
+        slot_guests+=("$prefix.$((offset+2))")
+    done
+}
+
+write_guest_netplan() {
+    local slot mac address
+    configure_slots "$1"
+    printf '%s\n' 'network:' '  version: 2' '  renderer: networkd' '  ethernets:'
+    for slot in "${!slot_guests[@]}"; do
+        mac=$((0x474841 + slot))
+        printf -v address '52:54:00:%02x:%02x:%02x' "$((mac >> 16))" "$((mac >> 8 & 255))" "$((mac & 255))"
+        cat <<EOF
+    runner-$slot:
+      match:
+        macaddress: "$address"
+      addresses: [${slot_guests[slot]}/30]
+      routes:
+        - to: default
+          via: ${slot_gateways[slot]}
+      nameservers:
+        addresses: [1.1.1.1, 9.9.9.9]
+      link-local: []
+      dhcp4: false
+      dhcp6: false
+      accept-ra: false
+EOF
     done
 }
 
@@ -348,6 +378,12 @@ main() {
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
     umask 077
 
+    if [[ "${1:-}" == guest-netplan ]]; then
+        (( $# == 2 )) || fail "Usage: $0 guest-netplan COUNT"
+        write_guest_netplan "$2"
+        return
+    fi
+
     (( EUID == 0 )) || fail "Run this helper as root."
     [[ ! -L "$state" ]] || fail "Invalid network state directory."
     install -d -m 0700 "$state"
@@ -370,7 +406,7 @@ main() {
             check_topology
             printf '%s ingress-v1\n' "$(<"$state/slots")"
             ;;
-        *) fail "Usage: $0 {setup RUNNER_USER UPLINK [--slots COUNT] [ADDITIONAL_LAN_CIDR ...]|check}" ;;
+        *) fail "Usage: $0 {setup RUNNER_USER UPLINK [--slots COUNT] [ADDITIONAL_LAN_CIDR ...]|check|guest-netplan COUNT}" ;;
     esac
 }
 

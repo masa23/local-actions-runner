@@ -9,11 +9,12 @@ import (
 	"github.com/actions/scaleset"
 )
 
-func TestFourRunnerSlotsShareOneHostLimit(t *testing.T) {
+func TestTenRunnerSlotsShareOneHostLimit(t *testing.T) {
+	const capacity = 10
 	work := t.TempDir()
-	slots := make([]runnerSlot, 0, maxQEMUSlots)
-	for index := range maxQEMUSlots {
-		slot, err := waitForRunnerSlot(t.Context(), work, maxQEMUSlots)
+	slots := make([]runnerSlot, 0, capacity)
+	for index := range capacity {
+		slot, err := waitForRunnerSlot(t.Context(), work, capacity)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -25,16 +26,16 @@ func TestFourRunnerSlotsShareOneHostLimit(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if slot, err := waitForRunnerSlot(ctx, work, maxQEMUSlots); !errors.Is(err, context.DeadlineExceeded) {
+	if slot, err := waitForRunnerSlot(ctx, work, capacity); !errors.Is(err, context.DeadlineExceeded) {
 		if slot.File != nil {
 			slot.Close()
 		}
-		t.Fatalf("fifth slot returned %v", err)
+		t.Fatalf("eleventh acquisition returned %v while all ten slots were held", err)
 	}
 	if err := slots[2].Close(); err != nil {
 		t.Fatal(err)
 	}
-	slot, err := waitForRunnerSlot(t.Context(), work, maxQEMUSlots)
+	slot, err := waitForRunnerSlot(t.Context(), work, capacity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,10 +45,11 @@ func TestFourRunnerSlotsShareOneHostLimit(t *testing.T) {
 	}
 }
 
-func TestScaleStartsUpToConfiguredJobsInOnePoll(t *testing.T) {
+func TestScaleStartsTenWorkersAndQueuesTheEleventh(t *testing.T) {
+	const capacity = 10
 	work := t.TempDir()
-	for range maxQEMUSlots {
-		slot, err := waitForRunnerSlot(t.Context(), work, maxQEMUSlots)
+	for range capacity {
+		slot, err := waitForRunnerSlot(t.Context(), work, capacity)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -56,13 +58,13 @@ func TestScaleStartsUpToConfiguredJobsInOnePoll(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	s := &scaler{
-		provisioner: provisioner{repo: "owner/repo", config: config{Backend: "qemu", MaxConcurrentJobs: maxQEMUSlots, WorkDir: work}},
+		provisioner: provisioner{repo: "owner/repo", config: config{Backend: "qemu", MaxConcurrentJobs: capacity, WorkDir: work}},
 		admission:   &jobAdmission{},
 		sessionCtx:  ctx,
 	}
 	defer s.stopWorkers()
 	message := &scaleset.RunnerScaleSetMessage{MessageID: 1}
-	for index := range maxQEMUSlots + 1 {
+	for index := range capacity + 1 {
 		message.JobAvailableMessages = append(message.JobAvailableMessages, &scaleset.JobAvailable{
 			JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: int64(index + 1), WorkflowRunID: 1},
 		})
@@ -73,8 +75,29 @@ func TestScaleStartsUpToConfiguredJobsInOnePoll(t *testing.T) {
 	if err := s.Scale(ctx, message); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.workers) != maxQEMUSlots || len(s.offers) != 1 || len(s.messages[1]) != maxQEMUSlots+1 {
+	if len(s.workers) != capacity || len(s.offers) != 1 || len(s.messages[1]) != capacity+1 {
 		t.Fatalf("workers=%d offers=%d unacknowledged=%d", len(s.workers), len(s.offers), len(s.messages[1]))
+	}
+	if s.offers[0].identity.requestID != 11 {
+		t.Fatalf("expected the eleventh request to remain queued, got %+v", s.offers[0])
+	}
+	s.workers[0].cancel()
+	deadline, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for len(s.offers) != 0 {
+		select {
+		case <-deadline.Done():
+			t.Fatal("the eleventh request was still queued after a worker stopped")
+		case <-ticker.C:
+			if err := s.Scale(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(s.workers) != capacity || s.workerFor(jobIdentity{requestID: 11}) == nil {
+		t.Fatalf("expected the eleventh request to take the freed worker slot, workers=%d", len(s.workers))
 	}
 }
 

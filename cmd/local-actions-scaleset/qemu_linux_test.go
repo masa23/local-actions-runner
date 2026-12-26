@@ -16,12 +16,22 @@ import (
 )
 
 func TestQEMUUsesTheNetworkOfItsLockedSlot(t *testing.T) {
-	for slot := range maxQEMUSlots {
-		args := (config{}).qemuArgs("q35", "job.qcow2", "jit.sock", "monitor.sock", slot)
-		tap := fmt.Sprintf("tap,id=runner-net,ifname=gha-qemu%d,script=no,downscript=no", slot)
-		device := fmt.Sprintf("virtio-net-pci,netdev=runner-net,mac=52:54:00:47:48:%02x", 0x41+slot)
+	for _, tc := range []struct {
+		slot int
+		mac  string
+	}{
+		{0, "52:54:00:47:48:41"},
+		{3, "52:54:00:47:48:44"},
+		{9, "52:54:00:47:48:4a"},
+		{10, "52:54:00:47:48:4b"},
+		{191, "52:54:00:47:49:00"},
+		{16383, "52:54:00:47:88:40"},
+	} {
+		args := (config{}).qemuArgs("q35", "job.qcow2", "jit.sock", "monitor.sock", tc.slot)
+		tap := fmt.Sprintf("tap,id=runner-net,ifname=gha-qemu%d,script=no,downscript=no", tc.slot)
+		device := "virtio-net-pci,netdev=runner-net,mac=" + tc.mac
 		if !slices.Contains(args, tap) || !slices.Contains(args, device) {
-			t.Fatalf("slot %d missing its TAP or MAC: %v", slot, args)
+			t.Fatalf("slot %d missing its TAP or MAC: %v", tc.slot, args)
 		}
 	}
 }
@@ -157,7 +167,10 @@ func TestQEMUNetworkReportRequiresIngressGuardForMultipleSlots(t *testing.T) {
 		{"4 ingress-v1\n", 4, true},
 		{"4 ingress-v1\n", 2, true},
 		{"2 ingress-v1\n", 4, false},
-		{"5 ingress-v1\n", 4, false},
+		{"5 ingress-v1\n", 4, true},
+		{"10 ingress-v1\n", 10, true},
+		{"10 ingress-v1\n", 11, false},
+		{"11 ingress-v1\n", 11, true},
 		{"4 unknown\n", 4, false},
 	} {
 		if err := validateQEMUNetworkReport(tc.output, tc.required); (err == nil) != tc.valid {

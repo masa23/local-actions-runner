@@ -182,3 +182,24 @@ printf 'QEMU TAP stays down until the ingress guard has been installed.\n'
     done
     printf 'QEMU slot subnets and per-TAP rules passed.\n'
 )
+
+for count in 1 5 10 11; do
+    config=$(bash "$helper" guest-netplan "$count")
+    [[ "$(grep -c '^    runner-[0-9]*:$' <<< "$config")" == "$count" ]]
+done
+[[ "$config" == *'macaddress: "52:54:00:47:48:4b"'* && "$config" == *'addresses: [198.18.0.42/30]'* ]]
+(
+    source "$helper"
+    configure_slots 192
+    [[ "${slot_taps[9]}" == 'gha-qemu9' && "${slot_subnets[9]}" == '198.18.0.36/30' ]]
+    [[ "${slot_subnets[63]}" == '198.18.0.252/30' && "${slot_guests[64]}" == '198.18.1.2' ]]
+    config=$(write_guest_netplan 192)
+    [[ "$config" == *'macaddress: "52:54:00:47:49:00"'* ]]
+)
+for invalid in 0 -1 16385 999999999999999999999999; do
+    if bash "$helper" guest-netplan "$invalid" > /dev/null 2>&1; then
+        printf 'Accepted invalid slot count %s\n' "$invalid" >&2
+        exit 1
+    fi
+done
+printf 'QEMU guest configurations cover varying slot counts and address boundaries.\n'
