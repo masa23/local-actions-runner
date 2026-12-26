@@ -11,14 +11,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
-const (
-	qemuNetworkHelper = "/usr/local/sbin/local-actions-qemu-network"
-	qemuTap           = "gha-qemu0"
-)
+const qemuNetworkHelper = "/usr/local/sbin/local-actions-qemu-network"
+const qemuIngressGuardVersion = "ingress-v1"
 
 func qemuMachine(arch string) (binary, machine string, err error) {
 	switch arch {
@@ -65,10 +64,12 @@ func (cfg config) checkQEMUPlatform() error {
 			return fmt.Errorf("%s must be a regular file", path)
 		}
 	}
-	return checkQEMUNetwork(context.Background())
+	return cfg.checkQEMUNetwork(context.Background())
 }
 
-func (cfg config) qemuArgs(machine, overlay, socket, monitor string) []string {
+func (cfg config) qemuArgs(machine, overlay, socket, monitor string, slot int) []string {
+	// Keep the original addresses and carry into the next octet for larger slot pools.
+	mac := 0x474841 + slot
 	args := []string{
 		"-machine", machine + ",accel=kvm", "-cpu", "host",
 		"-smp", strconv.Itoa(cfg.Resources.VCPUs),
@@ -77,8 +78,8 @@ func (cfg config) qemuArgs(machine, overlay, socket, monitor string) []string {
 		"-S", "-qmp", "unix:" + monitor + ",server=on,wait=off",
 		"-serial", "stdio",
 		"-drive", "if=virtio,format=qcow2,file=" + overlay,
-		"-netdev", "tap,id=runner-net,ifname=" + qemuTap + ",script=no,downscript=no",
-		"-device", "virtio-net-pci,netdev=runner-net,mac=52:54:00:47:48:41",
+		"-netdev", fmt.Sprintf("tap,id=runner-net,ifname=gha-qemu%d,script=no,downscript=no", slot),
+		"-device", fmt.Sprintf("virtio-net-pci,netdev=runner-net,mac=52:54:00:%02x:%02x:%02x", mac>>16, mac>>8&0xff, mac&0xff),
 		"-chardev", "socket,id=runner-jit,path=" + socket,
 		"-device", "virtio-serial-pci",
 		"-device", "virtserialport,chardev=runner-jit,name=org.localactions.jit",
@@ -96,18 +97,47 @@ func qemuCommand(ctx context.Context, binary string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func checkQEMUNetwork(ctx context.Context) error {
+func qemuVMCommand(binary string, args ...string) *exec.Cmd {
+	cmd := qemuCommand(context.Background(), binary, args...)
+	// Pass file descriptors directly. A Go-managed log writer makes Wait
+	// depend on the log sink even after QEMU has been killed.
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	return cmd
+}
+
+func (cfg config) checkQEMUNetwork(ctx context.Context) error {
 	checkCtx, cancelCheck := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelCheck()
 	check := qemuCommand(checkCtx, "sudo", "-n", "--", qemuNetworkHelper, "check")
-	check.Stdout, check.Stderr = os.Stdout, os.Stderr
-	if err := check.Run(); err != nil {
+	output, err := check.Output()
+	if err != nil {
+		var exitError *exec.ExitError
+		if errors.As(err, &exitError) {
+			return fmt.Errorf("QEMU network verification failed: %w: %s", err, strings.TrimSpace(string(exitError.Stderr)))
+		}
 		return fmt.Errorf("QEMU network verification failed: %w", err)
+	}
+	return validateQEMUNetworkReport(string(output), max(1, cfg.MaxConcurrentJobs))
+}
+
+func validateQEMUNetworkReport(output string, required int) error {
+	fields := strings.Fields(output)
+	// Older helpers can only be trusted when there is a single TAP.
+	if required == 1 && (len(fields) == 0 || len(fields) == 1 && fields[0] == "1") {
+		return nil
+	}
+	if len(fields) != 2 || fields[1] != qemuIngressGuardVersion {
+		return fmt.Errorf("QEMU network helper must report the %s TAP isolation capability for %d slots", qemuIngressGuardVersion, required)
+	}
+	count, err := strconv.Atoi(fields[0])
+	if err != nil || count < required {
+		return fmt.Errorf("QEMU network reports %q slots, configuration requires %d", fields[0], required)
 	}
 	return nil
 }
 
-func (cfg config) runQEMU(ctx context.Context, jit string, slot *os.File) (runErr error) {
+func (cfg config) runQEMU(ctx context.Context, jit string, slot runnerSlot) (runErr error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	binary, machine, err := qemuMachine(runtime.GOARCH)
@@ -142,15 +172,13 @@ func (cfg config) runQEMU(ctx context.Context, jit string, slot *os.File) (runEr
 	defer provision.Close()
 
 	monitor := filepath.Join(jobDir, "qmp.sock")
-	if err := checkQEMUNetwork(ctx); err != nil {
+	if err := cfg.checkQEMUNetwork(ctx); err != nil {
 		return err
 	}
 	// The provisioner owns QEMU shutdown and waits before removing its overlay.
-	cmd := qemuCommand(context.Background(), binary, cfg.qemuArgs(machine, overlay, socket, monitor)...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd := qemuVMCommand(binary, cfg.qemuArgs(machine, overlay, socket, monitor, slot.index)...)
 	// QEMU's fd set retains the shared slot while this VM exists.
-	cmd.ExtraFiles = []*os.File{slot}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.ExtraFiles = []*os.File{slot.File}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -179,7 +207,7 @@ func (cfg config) runQEMU(ctx context.Context, jit string, slot *os.File) (runEr
 	}()
 
 	startCtx, cancelStart := context.WithTimeout(ctx, 15*time.Second)
-	err = resumeQEMU(startCtx, monitor)
+	err = cfg.resumeQEMU(startCtx, monitor)
 	cancelStart()
 	if err != nil {
 		return err
@@ -187,7 +215,7 @@ func (cfg config) runQEMU(ctx context.Context, jit string, slot *os.File) (runEr
 	guardCtx, cancelGuard := context.WithCancel(ctx)
 	defer cancelGuard()
 	networkFailure := make(chan error, 1)
-	go func() { networkFailure <- watchQEMUNetwork(guardCtx, 5*time.Second, checkQEMUNetwork) }()
+	go func() { networkFailure <- watchQEMUNetwork(guardCtx, 5*time.Second, cfg.checkQEMUNetwork) }()
 
 	deadline := time.Now().Add(4 * time.Minute)
 	if err := provision.SetDeadline(deadline); err != nil {
@@ -214,7 +242,7 @@ func (cfg config) runQEMU(ctx context.Context, jit string, slot *os.File) (runEr
 	}
 }
 
-func resumeQEMU(ctx context.Context, monitor string) error {
+func (cfg config) resumeQEMU(ctx context.Context, monitor string) error {
 	dialer := net.Dialer{}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -226,7 +254,7 @@ func resumeQEMU(ctx context.Context, monitor string) error {
 			if err := conn.SetDeadline(deadline); err != nil {
 				return err
 			}
-			return authorizeQEMU(ctx, conn, checkQEMUNetwork)
+			return authorizeQEMU(ctx, conn, cfg.checkQEMUNetwork)
 		}
 		select {
 		case <-ctx.Done():

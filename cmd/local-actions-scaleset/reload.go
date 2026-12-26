@@ -127,7 +127,7 @@ func monitorRepositories(ctx context.Context, cfg config, admission *jobAdmissio
 		listeners.Go(func() {
 			// The repository owns its runner until shutdown, across listener sessions.
 			s := &scaler{provisioner: provisioner{repo: entry.Repo, config: cfg}, admission: admission, reloadSessions: sessions}
-			defer s.stopWorker()
+			defer s.stopWorkers()
 			for ctx.Err() == nil {
 				err := monitor(ctx, entry.Repo, entry.ScaleSet, strings.Join(entry.Labels, ","), s)
 				if ctx.Err() != nil {

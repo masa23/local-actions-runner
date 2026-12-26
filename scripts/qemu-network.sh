@@ -3,17 +3,15 @@
 
 namespace=gha-qemu
 netns_path=/run/netns/$namespace
-tap=gha-qemu0
 host_link=gha-qhost
 vm_link=gha-quplink
 table=gha_qemu
 state=/run/local-actions-qemu
-guest_subnet=198.18.0.0/30
-guest_gateway=198.18.0.1
-guest=198.18.0.2
 transit_host=198.19.0.1
 transit_vm=198.19.0.2
-topology_files=(uid uplink gateway routes host-firewall runner-firewall)
+# Each slot uses a /30 in 198.18.0.0/16, separate from the transit network.
+guest_slot_capacity=$((1 << (30 - 16)))
+topology_files=(uid uplink gateway routes host-firewall runner-firewall slots runner-ingress)
 
 fail() {
     printf '%s\n' "$*" >&2
@@ -22,6 +20,50 @@ fail() {
 
 host_net() { nsenter --net=/proc/1/ns/net -- "$@"; }
 runner_net() { nsenter --net="$netns_path" -- "$@"; }
+
+configure_slots() {
+    local count=$1 slot offset prefix
+    [[ "$count" =~ ^[1-9][0-9]{0,4}$ ]] && (( count <= guest_slot_capacity )) ||
+        fail "Runner slot count must fit in the guest network (1 to $guest_slot_capacity)."
+    slot_taps=()
+    slot_subnets=()
+    slot_gateways=()
+    slot_guests=()
+    for ((slot=0; slot<count; slot++)); do
+        offset=$((slot * 4))
+        prefix="198.18.$((offset >> 8))"
+        offset=$((offset & 255))
+        slot_taps+=("gha-qemu$slot")
+        slot_subnets+=("$prefix.$offset/30")
+        slot_gateways+=("$prefix.$((offset+1))")
+        slot_guests+=("$prefix.$((offset+2))")
+    done
+}
+
+write_guest_netplan() {
+    local slot mac address
+    configure_slots "$1"
+    printf '%s\n' 'network:' '  version: 2' '  renderer: networkd' '  ethernets:'
+    for slot in "${!slot_guests[@]}"; do
+        mac=$((0x474841 + slot))
+        printf -v address '52:54:00:%02x:%02x:%02x' "$((mac >> 16))" "$((mac >> 8 & 255))" "$((mac & 255))"
+        cat <<EOF
+    runner-$slot:
+      match:
+        macaddress: "$address"
+      addresses: [${slot_guests[slot]}/30]
+      routes:
+        - to: default
+          via: ${slot_gateways[slot]}
+      nameservers:
+        addresses: [1.1.1.1, 9.9.9.9]
+      link-local: []
+      dhcp4: false
+      dhcp6: false
+      accept-ra: false
+EOF
+    done
+}
 
 routed_prefixes() {
     host_net ip -4 -j route show table all | jq -r --arg link "$host_link" '
@@ -39,6 +81,33 @@ firewall_hash() {
     "$1" nft -n list table inet "$table" | sha256sum | cut -d ' ' -f 1
 }
 
+ingress_guard_hash() {
+    (
+        local tap
+        for tap in "${slot_taps[@]}"; do
+            runner_net tc -j filter show dev "$tap" ingress |
+                jq -ceS 'select(type == "array" and length > 0)' || exit 1
+        done
+    ) | sha256sum | cut -d ' ' -f 1
+}
+
+write_ingress_guard() {
+    local tap=$1 guest=$2 gateway=$3 prefix priority=2
+    shift 3
+    printf 'qdisc add dev %s ingress\n' "$tap"
+    printf 'filter add dev %s ingress pref 1 protocol arp flower skip_hw arp_sip %s arp_tip %s action pass\n' \
+        "$tap" "$guest" "$gateway"
+    for prefix in "$@"; do
+        printf 'filter add dev %s ingress pref %d protocol ip flower skip_hw dst_ip %s action drop\n' \
+            "$tap" "$priority" "$prefix"
+        priority=$((priority+1))
+    done
+    printf 'filter add dev %s ingress pref %d protocol ip flower skip_hw src_ip %s action pass\n' \
+        "$tap" "$priority" "$guest"
+    printf 'filter add dev %s ingress pref %d protocol all matchall skip_hw action drop\n' \
+        "$tap" "$((priority+1))"
+}
+
 check_link() {
     local run_in=$1 name=$2 address=$3
     [[ "$("$run_in" sysctl -n "net.ipv6.conf.$name.disable_ipv6")" == 1 ]] ||
@@ -50,7 +119,7 @@ check_link() {
 }
 
 check_topology() {
-    local topology=${1:-"$state"} uplink gateway file
+    local topology=${1:-"$state"} uplink gateway file slot subnet ingress
     for file in "${topology_files[@]}"; do
         [[ -f "$topology/$file" ]] || fail "Install the isolated QEMU network before starting a Runner."
     done
@@ -61,34 +130,27 @@ check_topology() {
        "$(runner_net sysctl -n net.ipv4.ip_forward)" == 1 ]] || fail "IPv4 forwarding is disabled."
     check_link host_net "$host_link" "$transit_host"
     check_link runner_net "$vm_link" "$transit_vm"
-    check_link runner_net "$tap" "$guest_gateway"
+    configure_slots "$(<"$topology/slots")"
     [[ "$(default_gateway host_net "$uplink")" == "$gateway" &&
        "$(default_gateway runner_net "$vm_link")" == "$transit_host" ]] || fail "Runner gateway has changed."
-    host_net ip -4 -j route show exact "$guest_subnet" | jq -e --arg dev "$host_link" --arg via "$transit_vm" '
-        length == 1 and .[0].dev == $dev and .[0].gateway == $via
-    ' >/dev/null || fail "The host route to the guest has changed."
+    for slot in "${!slot_taps[@]}"; do
+        check_link runner_net "${slot_taps[slot]}" "${slot_gateways[slot]}"
+        subnet=${slot_subnets[slot]}
+        host_net ip -4 -j route show exact "$subnet" | jq -e --arg dev "$host_link" --arg via "$transit_vm" '
+            length == 1 and .[0].dev == $dev and .[0].gateway == $via
+        ' >/dev/null || fail "The host route to guest network $subnet has changed."
+    done
     routed_prefixes | cmp -s - "$topology/routes" || fail "Host routes changed. Review and reprovision the Runner network."
     [[ "$(firewall_hash host_net)" == "$(<"$topology/host-firewall")" &&
        "$(firewall_hash runner_net)" == "$(<"$topology/runner-firewall")" ]] ||
         fail "A Runner firewall is missing or has changed."
+    ingress=$(ingress_guard_hash) || fail "A Runner TAP ingress guard is missing."
+    [[ "$ingress" == "$(<"$topology/runner-ingress")" ]] || fail "A Runner TAP ingress guard has changed."
 }
 
-write_rules() {
-    local run_in=$1 ingress=$2 uplink=$3 gateway=$4 source=$5 destination=$6 ranges=$7
+write_forward_rules() {
+    local ingress=$1 uplink=$2 gateway=$3 source=$4 destination=$5
     cat <<RULES
-table inet $table {
-    set denied_v4 {
-        type ipv4_addr
-        flags interval
-        auto-merge
-        elements = { $ranges }
-    }
-    chain local_input {
-        type filter hook input priority -10; policy accept;
-        iifname "$ingress" drop
-    }
-    chain vm_forward {
-        type filter hook forward priority -10; policy accept;
         iifname "$ingress" meta nfproto != ipv4 drop
         iifname "$ingress" ip saddr != { $source } drop
         iifname "$ingress" ip daddr @denied_v4 drop
@@ -100,13 +162,46 @@ table inet $table {
         iifname "$ingress" drop
         iifname "$uplink" oifname "$ingress" ip daddr { $destination } ct state { established, related } accept
         oifname "$ingress" drop
-    }
 RULES
+}
+
+write_rules() {
+    local run_in=$1 uplink=$2 gateway=$3 ranges=$4 slot host_sources
+    cat <<RULES
+table inet $table {
+    set denied_v4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = { $ranges }
+    }
+    chain local_input {
+        type filter hook input priority -10; policy accept;
+RULES
+    if [[ "$run_in" == host_net ]]; then
+        printf '        iifname "%s" drop\n' "$host_link"
+    else
+        printf '        iifname "%s" drop\n' "${slot_taps[@]}"
+    fi
+    cat <<'RULES'
+    }
+    chain vm_forward {
+        type filter hook forward priority -10; policy accept;
+RULES
+    if [[ "$run_in" == host_net ]]; then
+        host_sources=$(printf '%s\n' "$transit_vm" "${slot_guests[@]}" | paste -sd, -)
+        write_forward_rules "$host_link" "$uplink" "$gateway" "$host_sources" "$host_sources"
+    else
+        for slot in "${!slot_taps[@]}"; do
+            write_forward_rules "${slot_taps[slot]}" "$uplink" "$gateway" "${slot_guests[slot]}" "${slot_guests[slot]}"
+        done
+    fi
+    printf '    }\n'
     if [[ "$run_in" == host_net ]]; then
         cat <<RULES
     chain vm_nat {
         type nat hook postrouting priority srcnat; policy accept;
-        iifname "$ingress" oifname "$uplink" ip saddr { $source } masquerade
+        iifname "$host_link" oifname "$uplink" ip saddr { $host_sources } masquerade
     }
 RULES
     fi
@@ -160,20 +255,25 @@ rollback_setup() {
 }
 
 setup() {
-    (( $# >= 2 )) || fail "Usage: $0 setup RUNNER_USER UPLINK [ADDITIONAL_LAN_CIDR ...]"
+    (( $# >= 2 )) || fail "Usage: $0 setup RUNNER_USER UPLINK [--slots COUNT] [ADDITIONAL_LAN_CIDR ...]"
     [[ "$(stat -Lc %i /proc/self/ns/net)" == "$(stat -Lc %i /proc/1/ns/net)" ]] ||
         fail "Run setup in the host network namespace."
-    local uid uplink gateway prefix prefixes file host_table_exists
+    local uid uplink gateway prefix prefixes file host_table_exists count=1 slot
     uid=$(id -u -- "$1")
     (( uid != 0 )) || fail "The Runner must use a non-root account."
     uplink=$2
     shift 2
-    [[ "$uplink" =~ ^[[:alnum:]_.-]+$ && "$uplink" != "$host_link" && "$uplink" != "$tap" && "$uplink" != lo ]] ||
+    if [[ "${1:-}" == --slots ]]; then
+        (( $# >= 2 )) || fail "--slots requires a count."
+        count=$2
+        shift 2
+    fi
+    configure_slots "$count"
+    [[ "$uplink" =~ ^[[:alnum:]_.-]+$ && "$uplink" != "$host_link" && "$uplink" != gha-qemu* && "$uplink" != lo ]] ||
         fail "Invalid uplink."
     gateway=$(default_gateway host_net "$uplink")
     [[ "$gateway" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || fail "Invalid IPv4 gateway."
-    if [[ -e "$netns_path" ]] || host_net ip link show dev "$host_link" >/dev/null 2>&1 ||
-        host_net ip link show dev "$tap" >/dev/null 2>&1; then
+    if [[ -e "$netns_path" ]] || host_net ip link show dev "$host_link" >/dev/null 2>&1; then
         fail "A Runner network already exists. Stop the service and remove the old Runner links before setup."
     fi
     [[ "$(host_net sysctl -n net.ipv4.ip_forward)" == 1 ]] || fail "Enable host IPv4 forwarding before setup."
@@ -219,16 +319,22 @@ setup() {
     setup_ns_created=1
     host_net ip link add "$host_link" type veth peer name "$vm_link" netns "$namespace"
     setup_link_created=1
-    runner_net ip tuntap add dev "$tap" mode tap user "$uid"
+    for slot in "${!slot_taps[@]}"; do
+        runner_net ip tuntap add dev "${slot_taps[slot]}" mode tap user "$uid"
+        # This ingress guard survives an nftables ruleset reload. Install it
+        # before bringing up the TAP or enabling forwarding in the namespace.
+        write_ingress_guard "${slot_taps[slot]}" "${slot_guests[slot]}" "${slot_gateways[slot]}" "${ranges[@]}" |
+            runner_net tc -batch -
+    done
 
     # Separate rule sets survive a reload in either namespace.
     {
         if [[ "$host_table_exists" == true ]]; then
             printf 'delete table inet %s\n' "$table"
         fi
-        write_rules host_net "$host_link" "$uplink" "$gateway" "$guest, $transit_vm" "$guest, $transit_vm" "$prefixes"
+        write_rules host_net "$uplink" "$gateway" "$prefixes"
     } > "$setup_staging/host.nft"
-    write_rules runner_net "$tap" "$vm_link" "$transit_host" "$guest" "$guest" "$prefixes" > "$setup_staging/runner.nft"
+    write_rules runner_net "$vm_link" "$transit_host" "$prefixes" > "$setup_staging/runner.nft"
     host_net nft --check -f "$setup_staging/host.nft"
     runner_net nft --check -f "$setup_staging/runner.nft"
     host_net nft -f "$setup_staging/host.nft"
@@ -238,22 +344,26 @@ setup() {
     runner_net sysctl -qw net.ipv4.ip_forward=1
     host_net sysctl -qw "net.ipv6.conf.$host_link.disable_ipv6=1"
     runner_net sysctl -qw "net.ipv6.conf.$vm_link.disable_ipv6=1"
-    runner_net sysctl -qw "net.ipv6.conf.$tap.disable_ipv6=1"
     host_net ip addr add "$transit_host/30" dev "$host_link"
     runner_net ip addr add "$transit_vm/30" dev "$vm_link"
-    runner_net ip addr add "$guest_gateway/30" dev "$tap"
     runner_net ip link set lo up
-    runner_net ip link set "$tap" up
     runner_net ip link set "$vm_link" up
     host_net ip link set "$host_link" up
     runner_net ip route add default via "$transit_host" dev "$vm_link"
-    host_net ip route add "$guest_subnet" via "$transit_vm" dev "$host_link"
+    for slot in "${!slot_taps[@]}"; do
+        runner_net sysctl -qw "net.ipv6.conf.${slot_taps[slot]}.disable_ipv6=1"
+        runner_net ip addr add "${slot_gateways[slot]}/30" dev "${slot_taps[slot]}"
+        runner_net ip link set "${slot_taps[slot]}" up
+        host_net ip route add "${slot_subnets[slot]}" via "$transit_vm" dev "$host_link"
+    done
 
     printf '%s\n' "$uid" > "$setup_staging/uid"
     printf '%s\n' "$uplink" > "$setup_staging/uplink"
     printf '%s\n' "$gateway" > "$setup_staging/gateway"
+    printf '%s\n' "$count" > "$setup_staging/slots"
     firewall_hash host_net > "$setup_staging/host-firewall"
     firewall_hash runner_net > "$setup_staging/runner-firewall"
+    ingress_guard_hash > "$setup_staging/runner-ingress"
     check_topology "$setup_staging"
     setup_publishing_state=1
     for file in "${topology_files[@]}"; do
@@ -267,6 +377,12 @@ main() {
     set -euo pipefail
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
     umask 077
+
+    if [[ "${1:-}" == guest-netplan ]]; then
+        (( $# == 2 )) || fail "Usage: $0 guest-netplan COUNT"
+        write_guest_netplan "$2"
+        return
+    fi
 
     (( EUID == 0 )) || fail "Run this helper as root."
     [[ ! -L "$state" ]] || fail "Invalid network state directory."
@@ -288,8 +404,9 @@ main() {
             [[ "$(stat -Lc %i /proc/self/ns/net)" == "$(stat -Lc %i "$netns_path")" ]] ||
                 fail "Start the controller in the isolated QEMU network namespace."
             check_topology
+            printf '%s ingress-v1\n' "$(<"$state/slots")"
             ;;
-        *) fail "Usage: $0 {setup RUNNER_USER UPLINK [ADDITIONAL_LAN_CIDR ...]|check}" ;;
+        *) fail "Usage: $0 {setup RUNNER_USER UPLINK [--slots COUNT] [ADDITIONAL_LAN_CIDR ...]|check|guest-netplan COUNT}" ;;
     esac
 }
 

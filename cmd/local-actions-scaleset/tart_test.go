@@ -34,7 +34,7 @@ esac
 			if err := os.WriteFile(cfg.Tart.ScriptPath, []byte(script), 0600); err != nil {
 				t.Fatal(err)
 			}
-			slot, err := waitForRunnerSlot(t.Context(), cfg.WorkDir)
+			slot, err := waitForRunnerSlot(t.Context(), cfg.WorkDir, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -98,7 +98,7 @@ esac
 			if err := os.WriteFile(cfg.Tart.ScriptPath, []byte(script), 0600); err != nil {
 				t.Fatal(err)
 			}
-			slot, err := waitForRunnerSlot(t.Context(), cfg.WorkDir)
+			slot, err := waitForRunnerSlot(t.Context(), cfg.WorkDir, 1)
 			if err != nil {
 				t.Fatal(err)
 			}

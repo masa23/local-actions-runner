@@ -15,7 +15,7 @@ import (
 
 func TestSharedRunnerSlot(t *testing.T) {
 	work := t.TempDir()
-	first, err := waitForRunnerSlot(context.Background(), work)
+	first, err := waitForRunnerSlot(context.Background(), work, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,8 +23,8 @@ func TestSharedRunnerSlot(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	second, err := waitForRunnerSlot(ctx, work)
-	if second != nil {
+	second, err := waitForRunnerSlot(ctx, work, 1)
+	if second.File != nil {
 		second.Close()
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -36,7 +36,7 @@ func TestSharedRunnerSlot(t *testing.T) {
 	}
 	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	second, err = waitForRunnerSlot(ctx, work)
+	second, err = waitForRunnerSlot(ctx, work, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,14 +103,14 @@ func TestListenerReconnectKeepsActiveRunner(t *testing.T) {
 				workerCtx = activeCtx
 				done := make(chan error, 1)
 				running = &worker{name: "test-runner", cancel: stop, done: done}
-				s.active = running
+				s.workers = []*worker{running}
 				go func() {
 					<-activeCtx.Done()
 					done <- activeCtx.Err()
 				}()
 				return errors.New("GitHub disconnected")
 			}
-			if s.active != running || workerCtx.Err() != nil {
+			if (len(s.workers) != 1 || s.workers[0] != running) || workerCtx.Err() != nil {
 				reconnected <- errors.New("reconnect stopped or lost the active runner")
 			} else {
 				reconnected <- nil
@@ -158,7 +158,7 @@ func TestScaleDoesNotProvisionFromAggregateStats(t *testing.T) {
 	if err := s.Scale(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
-	if s.active != nil || len(s.offers) != 0 {
+	if len(s.workers) != 0 || len(s.offers) != 0 {
 		t.Fatal("aggregate statistics must not start a worker without a workflow run identity")
 	}
 }
@@ -208,7 +208,7 @@ func TestScalePollsWhileWaitingForSlotAndAcquiresUnderLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	work := t.TempDir()
-	slot, err := waitForRunnerSlot(ctx, work)
+	slot, err := waitForRunnerSlot(ctx, work, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,8 +244,8 @@ esac
 			}
 			lockCtx, stop := context.WithTimeout(ctx, 20*time.Millisecond)
 			defer stop()
-			other, err := waitForRunnerSlot(lockCtx, work)
-			if other != nil {
+			other, err := waitForRunnerSlot(lockCtx, work, 1)
+			if other.File != nil {
 				other.Close()
 			}
 			locked <- err
@@ -265,7 +265,7 @@ esac
 	case <-ctx.Done():
 		t.Fatal("Scale blocked while another repository held the runner slot")
 	}
-	if s.active == nil {
+	if len(s.workers) == 0 {
 		t.Fatal("no worker waiting for the offered request")
 	}
 	defer func() {
@@ -285,7 +285,7 @@ esac
 		if !slices.Equal(ids, []int64{123}) {
 			t.Fatalf("unexpected acquisition: %v", ids)
 		}
-	case err := <-s.active.done:
+	case err := <-s.workers[0].done:
 		t.Fatalf("worker stopped before trying to acquire the job: %v", err)
 	case <-ctx.Done():
 		t.Fatal("worker did not try to acquire the job after the slot was released")
@@ -299,7 +299,7 @@ esac
 		t.Fatal("acquisition did not finish")
 	}
 	select {
-	case err := <-s.active.done:
+	case err := <-s.workers[0].done:
 		if !errors.Is(err, errOfferDeclined) {
 			t.Fatalf("worker did not recognize the remote acquisition was declined: %v", err)
 		}
@@ -316,7 +316,7 @@ func TestWaitingOfferIsCanceledOnReloadDisconnectOrCompletion(t *testing.T) {
 			sessionCtx, disconnect := context.WithCancel(ctx)
 			defer disconnect()
 			work := t.TempDir()
-			slot, err := waitForRunnerSlot(ctx, work)
+			slot, err := waitForRunnerSlot(ctx, work, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -336,10 +336,10 @@ func TestWaitingOfferIsCanceledOnReloadDisconnectOrCompletion(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if s.active == nil {
+			if len(s.workers) == 0 {
 				t.Fatal("no worker waiting for the offered request")
 			}
-			done := s.active.done
+			done := s.workers[0].done
 			switch reason {
 			case "reload":
 				s.admission.close()
@@ -438,20 +438,20 @@ func TestMessageAcknowledgmentWaitsForEveryRequest(t *testing.T) {
 func TestZeroAssignmentsDoNotExpireAnUnclaimedOffer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := &scaler{active: &worker{
+	s := &scaler{workers: []*worker{{
 		offerID: jobIdentity{requestID: 11},
 		cancel:  cancel,
 		done:    make(chan error),
-	}}
+	}}}
 	if err := s.Scale(ctx, &scaleset.RunnerScaleSetMessage{
 		Statistics: &scaleset.RunnerScaleSetStatistic{},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !s.active.idleSince.IsZero() {
+	if !s.workers[0].idleSince.IsZero() {
 		t.Fatal("zero assigned jobs started the idle timer before acquisition")
 	}
-	s.active.idleSince = time.Now().Add(-2 * time.Minute)
+	s.workers[0].idleSince = time.Now().Add(-2 * time.Minute)
 	if err := s.Scale(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -464,17 +464,17 @@ func TestDeclinedAcquisitionKeepsExplicitAssignment(t *testing.T) {
 	job := scaleset.JobMessageBase{RunnerRequestID: 11, WorkflowRunID: 111}
 	done := make(chan error, 1)
 	s := &scaler{
-		active: &worker{offerID: identityOf(job), cancel: func() {}, done: done},
+		workers: []*worker{{offerID: identityOf(job), cancel: func() {}, done: done}},
 	}
 	s.updateOffers(&scaleset.RunnerScaleSetMessage{
 		MessageID:           7,
 		JobAssignedMessages: []*scaleset.JobAssigned{{JobMessageBase: job}},
 	})
 	done <- errOfferDeclined
-	if err := s.observeWorker(nil); err != nil {
+	if err := s.observeWorkers(nil); err != nil {
 		t.Fatal(err)
 	}
-	if s.active != nil || len(s.offers) != 1 || s.offers[0].acquire || s.offers[0].workflowRunID != job.WorkflowRunID {
+	if len(s.workers) != 0 || len(s.offers) != 1 || s.offers[0].acquire || s.offers[0].workflowRunID != job.WorkflowRunID {
 		t.Fatalf("explicit assignment was not eligible to recover after acquisition was declined: %+v", s.offers)
 	}
 	if len(s.messages[7]) != 1 {
@@ -553,7 +553,7 @@ func TestWaitingOpaqueAssignmentIgnoresOtherJobs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	work := t.TempDir()
-	slot, err := waitForRunnerSlot(ctx, work)
+	slot, err := waitForRunnerSlot(ctx, work, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -576,13 +576,13 @@ func TestWaitingOpaqueAssignmentIgnoresOtherJobs(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if s.active == nil || s.active.offerID.jobID != jobID {
+	if len(s.workers) == 0 || s.workers[0].offerID.jobID != jobID {
 		t.Fatal("the opaque assignment did not start a worker waiting for the slot")
 	}
-	done := s.active.done
-	stopWorker := s.active.cancel
+	done := s.workers[0].done
+	stopWorker := s.workers[0].cancel
 	canceled := false
-	s.active.cancel = func() {
+	s.workers[0].cancel = func() {
 		canceled = true
 		stopWorker()
 	}
@@ -628,26 +628,26 @@ func TestOfferRemainsUnacknowledgedAfterVMStartupFailure(t *testing.T) {
 	jitReady := make(chan struct{})
 	done := make(chan error, 1)
 	s := &scaler{
-		active:   &worker{offerID: jobID, jitReady: jitReady, done: done, cancel: func() {}},
+		workers:  []*worker{{offerID: jobID, jitReady: jitReady, done: done, cancel: func() {}}},
 		messages: messageAcks{messageID: {jobID}},
 	}
 	remote := &trackingMessageSession{}
 	client := &messageClient{Client: remote, pending: s.messages}
 
 	close(jitReady)
-	if err := s.observeWorker(nil); err != nil {
+	if err := s.observeWorkers(nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := client.GetMessage(context.Background(), messageID, 1); err != nil {
 		t.Fatal(err)
 	}
-	if len(remote.deleted) != 0 || !s.active.prepared {
+	if len(remote.deleted) != 0 || !s.workers[0].prepared {
 		t.Fatal("issuing the JIT configuration should never acknowledge the offer")
 	}
 
 	bootErr := errors.New("VM startup failed")
 	done <- bootErr
-	if err := s.observeWorker(nil); !errors.Is(err, bootErr) {
+	if err := s.observeWorkers(nil); !errors.Is(err, bootErr) {
 		t.Fatalf("startup failure did not restart the listener: %v", err)
 	}
 	if err := client.DeleteMessage(context.Background(), messageID); err != nil {
@@ -662,7 +662,7 @@ func TestJobStartAcknowledgesPreparedOffer(t *testing.T) {
 	const messageID = 31
 	jobID := jobIdentity{jobID: "53e8756d-0c63-4d2a-905c-77fe8fd3c40c"}
 	s := &scaler{
-		active:   &worker{name: "runner", offerID: jobID, prepared: true},
+		workers:  []*worker{{name: "runner", offerID: jobID, prepared: true}},
 		messages: messageAcks{messageID: {jobID}},
 	}
 	if err := s.Scale(context.Background(), &scaleset.RunnerScaleSetMessage{
@@ -691,7 +691,7 @@ func TestBridgingEventRemovesDuplicateWaitingAssignment(t *testing.T) {
 	for _, active := range []bool{false, true} {
 		s := &scaler{}
 		if active {
-			s.active = &worker{offerID: identityOf(byRequest)}
+			s.workers = []*worker{{offerID: identityOf(byRequest)}}
 		}
 		s.updateOffers(&scaleset.RunnerScaleSetMessage{
 			MessageID:            1,
@@ -703,8 +703,8 @@ func TestBridgingEventRemovesDuplicateWaitingAssignment(t *testing.T) {
 			JobAvailableMessages: []*scaleset.JobAvailable{{JobMessageBase: both}},
 		})
 		if active {
-			if len(s.offers) != 0 || s.active.offerID != identityOf(both) || s.active.assignment == nil {
-				t.Fatalf("linked job still depended on a duplicate queued assignment: worker=%+v queue=%+v", s.active, s.offers)
+			if len(s.offers) != 0 || s.workers[0].offerID != identityOf(both) || s.workers[0].assignment == nil {
+				t.Fatalf("linked job still depended on a duplicate queued assignment: worker=%+v queue=%+v", s.workers, s.offers)
 			}
 		} else if len(s.offers) != 1 || s.offers[0].acquire || s.offers[0].identity != identityOf(both) {
 			t.Fatalf("linked IDs should result in one assigned offer: %+v", s.offers)
@@ -734,9 +734,9 @@ func TestRedeliveredOfferRecoversPreviouslyAcquiredRequest(t *testing.T) {
 			failure := errors.New(stage + " failed")
 			done <- failure
 			s := &scaler{
-				active: &worker{offerID: identityOf(job), acquired: acquired, jitReady: jitReady, done: done, cancel: func() {}},
+				workers: []*worker{{offerID: identityOf(job), acquired: acquired, jitReady: jitReady, done: done, cancel: func() {}}},
 			}
-			if err := s.observeWorker(nil); !errors.Is(err, failure) {
+			if err := s.observeWorkers(nil); !errors.Is(err, failure) {
 				t.Fatalf("unexpected worker exit: %v", err)
 			}
 			s.updateOffers(&scaleset.RunnerScaleSetMessage{
@@ -753,8 +753,8 @@ func TestRedeliveredOfferRecoversPreviouslyAcquiredRequest(t *testing.T) {
 				MessageID:            2,
 				JobCompletedMessages: []*scaleset.JobCompleted{{JobMessageBase: job}},
 			})
-			if s.acquiredOffer != (jobIdentity{}) {
-				t.Fatalf("completion did not clear the previous acquisition: %+v", s.acquiredOffer)
+			if len(s.acquiredOffers) != 0 {
+				t.Fatalf("completion did not clear the previous acquisition: %+v", s.acquiredOffers)
 			}
 		})
 	}
@@ -766,9 +766,9 @@ func TestWorkerExitRecordsAcquisitionAfterAnEarlierEmptyRead(t *testing.T) {
 	acquired := make(chan struct{})
 	done := make(chan error, 1)
 	w := &worker{offerID: id, acquired: acquired, done: done, cancel: func() {}}
-	s := &scaler{active: w, messages: messageAcks{1: {id}}}
-	if err := s.observeWorker(nil); err != nil || s.acquiredOffer != (jobIdentity{}) {
-		t.Fatalf("worker should still be waiting for the acquisition: %v, %+v", err, s.acquiredOffer)
+	s := &scaler{workers: []*worker{w}, messages: messageAcks{1: {id}}}
+	if err := s.observeWorkers(nil); err != nil || len(s.acquiredOffers) != 0 {
+		t.Fatalf("worker should still be waiting for the acquisition: %v, %+v", err, s.acquiredOffers)
 	}
 
 	// AcquireJobs and the failing JIT request finish after the observer's
@@ -779,8 +779,8 @@ func TestWorkerExitRecordsAcquisitionAfterAnEarlierEmptyRead(t *testing.T) {
 	if err := s.finishWorker(w, <-done); !errors.Is(err, jitErr) {
 		t.Fatalf("unexpected worker exit: %v", err)
 	}
-	if s.active != nil || s.acquiredOffer != id || len(s.messages[1]) != 1 {
-		t.Fatalf("exit lost the acquisition or acknowledged the offer: acquired=%+v pending=%+v", s.acquiredOffer, s.messages)
+	if len(s.workers) != 0 || s.acquiredOffers[id.requestID] != id || len(s.messages[1]) != 1 {
+		t.Fatalf("exit lost the acquisition or acknowledged the offer: acquired=%+v pending=%+v", s.acquiredOffers, s.messages)
 	}
 	s.updateOffers(&scaleset.RunnerScaleSetMessage{
 		MessageID:            2,
@@ -812,9 +812,9 @@ func TestSuccessfulVMExitWithoutMatchingJobKeepsOffer(t *testing.T) {
 			done := make(chan error, 1)
 			done <- nil
 			s := &scaler{
-				active: &worker{
+				workers: []*worker{{
 					name: runner, acquired: acquired, done: done, offerID: offered, prepared: true, cancel: func() {},
-				},
+				}},
 				messages: messageAcks{messageID: {offered}},
 			}
 			if err := s.Scale(t.Context(), message); !errors.Is(err, errOfferUnconfirmed) {
@@ -825,8 +825,8 @@ func TestSuccessfulVMExitWithoutMatchingJobKeepsOffer(t *testing.T) {
 			if err := client.DeleteMessage(t.Context(), messageID); err != nil {
 				t.Fatal(err)
 			}
-			if len(remote.deleted) != 0 || s.active != nil || s.acquiredOffer != offered {
-				t.Fatalf("successful VM exit discarded the outstanding offer: deleted=%v acquired=%+v", remote.deleted, s.acquiredOffer)
+			if len(remote.deleted) != 0 || len(s.workers) != 0 || s.acquiredOffers[offered.requestID] != offered {
+				t.Fatalf("successful VM exit discarded the outstanding offer: deleted=%v acquired=%+v", remote.deleted, s.acquiredOffers)
 			}
 		})
 	}
@@ -842,7 +842,7 @@ func TestCancelingVMForDifferentCompletedJobKeepsOffer(t *testing.T) {
 		name: runner, prepared: true, offerID: offered, done: done,
 		cancel: func() { done <- context.Canceled },
 	}
-	s := &scaler{active: w, messages: messageAcks{offerMessageID: {offered}}}
+	s := &scaler{workers: []*worker{w}, messages: messageAcks{offerMessageID: {offered}}}
 	if err := s.Scale(t.Context(), &scaleset.RunnerScaleSetMessage{
 		MessageID:            32,
 		JobCompletedMessages: []*scaleset.JobCompleted{{RunnerName: runner, JobMessageBase: completed}},
@@ -862,8 +862,8 @@ func TestCancelingVMForDifferentCompletedJobKeepsOffer(t *testing.T) {
 	if err := client.DeleteMessage(t.Context(), offerMessageID); err != nil {
 		t.Fatal(err)
 	}
-	if len(remote.deleted) != 0 || s.active != nil {
-		t.Fatalf("VM shutdown released the wrong offer: deleted=%v active=%v", remote.deleted, s.active != nil)
+	if len(remote.deleted) != 0 || len(s.workers) != 0 {
+		t.Fatalf("VM shutdown released the wrong offer: deleted=%v active=%v", remote.deleted, len(s.workers) != 0)
 	}
 }
 
@@ -873,13 +873,13 @@ func TestInterruptedOfferCanDrainWithoutForcingReconnect(t *testing.T) {
 	done := make(chan error, 1)
 	done <- errOfferInterrupted
 	s := &scaler{
-		active:   &worker{offerID: offered, done: done, cancel: func() {}},
+		workers:  []*worker{{offerID: offered, done: done, cancel: func() {}}},
 		messages: messageAcks{offerMessageID: {offered}},
 	}
 	if err := s.Scale(t.Context(), nil); err != nil {
 		t.Fatalf("interrupting an unclaimed offer should permit the listener to drain: %v", err)
 	}
-	if s.active != nil || len(s.messages[offerMessageID]) != 1 {
+	if len(s.workers) != 0 || len(s.messages[offerMessageID]) != 1 {
 		t.Fatalf("interrupting an unclaimed offer should keep it queued for redelivery: %+v", s.messages)
 	}
 }
@@ -888,7 +888,7 @@ func TestReplayArrivingWithPreviousSessionWorkerExitIsRetried(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	work := t.TempDir()
-	slot, err := waitForRunnerSlot(ctx, work)
+	slot, err := waitForRunnerSlot(ctx, work, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -910,10 +910,10 @@ func TestReplayArrivingWithPreviousSessionWorkerExitIsRetried(t *testing.T) {
 	}
 	s := &scaler{
 		provisioner: provisioner{repo: "owner/repo", config: config{WorkDir: work}},
-		active:      &worker{sessionCtx: oldSession, offerID: identityOf(job), done: done, cancel: cancelOldWorker},
+		workers:     []*worker{{sessionCtx: oldSession, offerID: identityOf(job), done: done, cancel: cancelOldWorker}},
 		admission:   &jobAdmission{},
 	}
-	defer s.stopWorker()
+	defer s.stopWorkers()
 
 	acknowledged := make(chan int, 1)
 	runSession := func(poll func(context.Context) (*scaleset.RunnerScaleSetMessage, error)) error {
@@ -958,7 +958,7 @@ func TestReplayArrivingWithPreviousSessionWorkerExitIsRetried(t *testing.T) {
 	}); !errors.Is(err, finished) {
 		t.Fatalf("unexpected retry result: %v", err)
 	}
-	if s.active == nil || s.active.offerID != identityOf(job) || len(acknowledged) != 0 {
+	if len(s.workers) == 0 || s.workers[0].offerID != identityOf(job) || len(acknowledged) != 0 {
 		t.Fatal("the replayed job did not get a new worker waiting for the slot without an acknowledgment")
 	}
 }
@@ -970,7 +970,7 @@ func TestFinishedWorkerFromPreviousSessionDoesNotInterruptFirstPoll(t *testing.T
 	done := make(chan error, 1)
 	done <- errOfferInterrupted
 	s := &scaler{
-		active:     &worker{sessionCtx: oldSession, done: done, offerID: jobIdentity{requestID: 123}, cancel: func() {}},
+		workers:    []*worker{{sessionCtx: oldSession, done: done, offerID: jobIdentity{requestID: 123}, cancel: func() {}}},
 		admission:  &jobAdmission{},
 		sessionCtx: ctx,
 		messages:   make(messageAcks),
@@ -983,7 +983,7 @@ func TestFinishedWorkerFromPreviousSessionDoesNotInterruptFirstPoll(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Run(ctx, s); !errors.Is(err, polled) || s.active != nil {
+	if err := l.Run(ctx, s); !errors.Is(err, polled) || len(s.workers) != 0 {
 		t.Fatalf("a worker that finished before any redelivery should not restart the session: %v", err)
 	}
 }
@@ -992,7 +992,7 @@ func TestMatchingCompletionAndWorkerExitAllowNextJob(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	work := t.TempDir()
-	slot, err := waitForRunnerSlot(ctx, work)
+	slot, err := waitForRunnerSlot(ctx, work, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1004,12 +1004,12 @@ func TestMatchingCompletionAndWorkerExitAllowNextJob(t *testing.T) {
 	done <- nil
 	s := &scaler{
 		provisioner: provisioner{repo: "owner/repo", config: config{WorkDir: work}},
-		active:      &worker{name: "first-runner", offerID: identityOf(first), done: done, prepared: true, cancel: func() {}},
+		workers:     []*worker{{name: "first-runner", offerID: identityOf(first), done: done, prepared: true, cancel: func() {}}},
 		admission:   &jobAdmission{},
 		sessionCtx:  ctx,
 		messages:    messageAcks{1: {identityOf(first)}},
 	}
-	defer s.stopWorker()
+	defer s.stopWorkers()
 	if err := s.Scale(ctx, &scaleset.RunnerScaleSetMessage{
 		MessageID:            2,
 		JobCompletedMessages: []*scaleset.JobCompleted{{RunnerName: "first-runner", JobMessageBase: first}},
@@ -1017,7 +1017,7 @@ func TestMatchingCompletionAndWorkerExitAllowNextJob(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("the matching completion arrived in time to handle the worker exit: %v", err)
 	}
-	if s.active == nil || s.active.offerID != identityOf(second) {
+	if len(s.workers) == 0 || s.workers[0].offerID != identityOf(second) {
 		t.Fatal("the second job did not start waiting for the shared slot")
 	}
 	if len(s.messages[1]) != 0 || !slices.Equal(s.messages[2], []jobIdentity{identityOf(second)}) {
