@@ -692,9 +692,18 @@ func (s *scaler) startWorker(ctx context.Context, offer jobOffer) {
 
 type runnerSlot struct {
 	*os.File
+	reservation   *os.File
 	index         int
 	usedSlots     int
 	usedMemoryMiB int
+}
+
+func (s runnerSlot) Close() error {
+	err := s.File.Close()
+	if s.reservation != nil {
+		err = errors.Join(err, s.reservation.Close())
+	}
+	return err
 }
 
 func waitForRunnerSlot(ctx context.Context, work string, count int) (runnerSlot, error) {

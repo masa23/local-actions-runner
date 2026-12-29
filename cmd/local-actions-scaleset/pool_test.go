@@ -159,7 +159,7 @@ func TestQEMUPoolKeepsAnInheritedReservationAcrossControllerExit(t *testing.T) {
 	defer write.Close()
 	child := exec.CommandContext(t.Context(), "/bin/sh", "-c", "read -r release")
 	child.Stdin = read
-	child.ExtraFiles = []*os.File{slot.File}
+	child.ExtraFiles = []*os.File{slot.File, slot.reservation}
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -206,5 +206,49 @@ func TestQEMUPoolRejectsAnOccupiedSlotWithoutAReservation(t *testing.T) {
 	defer foreign.Close()
 	if _, _, err := pool.tryReserve(t.Context(), 4096); err == nil || !strings.Contains(err.Error(), "read occupied QEMU slot") {
 		t.Fatalf("expected occupied slot without metadata to block admission, got %v", err)
+	}
+}
+
+func TestQEMUPoolRejectsAStaleReservationOnAnOccupiedSlot(t *testing.T) {
+	cfg := testPoolConfig(t, 2, 8192)
+	pool := joinTestPool(t, cfg)
+	old, err := pool.reserve(t.Context(), vmResources{8, 4096}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A bare slot lock does not renew the previous VM's memory reservation.
+	foreign, err := waitForRunnerSlot(t.Context(), cfg.WorkDir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer foreign.Close()
+	if foreign.index != old.index {
+		t.Fatal("expected to reuse the same slot")
+	}
+	next, _, err := pool.tryReserve(t.Context(), 4096)
+	if next.File != nil {
+		next.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "no live memory reservation") {
+		t.Fatalf("stale record should block admission, got %v", err)
+	}
+}
+
+func TestQEMUPoolRejectedPolicyChangeKeepsItsLease(t *testing.T) {
+	cfg := testPoolConfig(t, 2, 8192)
+	pool := joinTestPool(t, cfg)
+	peer := joinTestPool(t, cfg)
+	changed := cfg
+	changed.ResourceLimits.MemoryMiB = 12288
+	if err := pool.updatePolicy(t.Context(), changed.poolPolicy()); err == nil {
+		t.Fatal("a peer on the existing policy should prevent the change")
+	}
+	peer.close()
+	if unexpected, err := changed.joinPool(t.Context()); err == nil {
+		unexpected.close()
+		t.Fatal("a failed change must keep the current controller's shared lease")
 	}
 }

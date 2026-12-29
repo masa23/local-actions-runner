@@ -176,9 +176,15 @@ func (cfg config) runQEMU(ctx context.Context, jit string, slot runnerSlot) (run
 		return err
 	}
 	// The provisioner owns QEMU shutdown and waits before removing its overlay.
-	cmd := qemuVMCommand(binary, cfg.qemuArgs(machine, overlay, socket, monitor, slot.index)...)
-	// QEMU's fd set retains the shared slot while this VM exists.
-	cmd.ExtraFiles = []*os.File{slot.File}
+	args := cfg.qemuArgs(machine, overlay, socket, monitor, slot.index)
+	files := []*os.File{slot.File}
+	// QEMU retains both the slot and its memory reservation while the VM exists.
+	if slot.reservation != nil {
+		args = append(args, "-add-fd", "fd=4,set=2")
+		files = append(files, slot.reservation)
+	}
+	cmd := qemuVMCommand(binary, args...)
+	cmd.ExtraFiles = files
 	if err := ctx.Err(); err != nil {
 		return err
 	}

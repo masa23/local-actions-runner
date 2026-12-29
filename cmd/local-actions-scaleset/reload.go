@@ -169,22 +169,17 @@ type repositoryGeneration struct {
 	stopped   <-chan struct{}
 }
 
-func startRepositoryGeneration(ctx context.Context, cfg config, sessions *reloadSessions,
+func startRepositoryGeneration(ctx context.Context, cfg config, pool *qemuPool, sessions *reloadSessions,
 	monitor repositoryMonitor, retryDelay time.Duration,
-) (repositoryGeneration, error) {
-	pool, err := cfg.joinPool(ctx)
-	if err != nil {
-		return repositoryGeneration{}, err
-	}
+) repositoryGeneration {
 	ctx, cancel := context.WithCancel(ctx)
 	admission := &jobAdmission{pool: pool}
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		defer pool.close()
 		monitorRepositories(ctx, cfg, admission, sessions, monitor, retryDelay)
 	}()
-	return repositoryGeneration{admission, cancel, stopped}, nil
+	return repositoryGeneration{admission, cancel, stopped}
 }
 
 func (g repositoryGeneration) stop() {
@@ -208,10 +203,12 @@ func (g repositoryGeneration) drain(ctx context.Context) {
 func runReloadable(ctx context.Context, cfg config, reload <-chan os.Signal,
 	readConfig func() (config, error), monitor repositoryMonitor, retryDelay time.Duration,
 ) error {
-	current, err := startRepositoryGeneration(ctx, cfg, nil, monitor, retryDelay)
+	pool, err := cfg.joinPool(ctx)
 	if err != nil {
 		return err
 	}
+	defer func() { pool.close() }()
+	current := startRepositoryGeneration(ctx, cfg, pool, nil, monitor, retryDelay)
 	defer func() { current.stop() }()
 	for ctx.Err() == nil {
 		next, changed := waitForConfigChange(ctx, cfg, reload, readConfig)
@@ -228,26 +225,41 @@ func runReloadable(ctx context.Context, cfg config, reload <-chan os.Signal,
 
 		targetCount := len(next.runnerTargets())
 		sessions := newReloadSessions(targetCount)
-		candidate, err := startRepositoryGeneration(ctx, next, sessions, monitor, retryDelay)
+		candidatePool := pool
+		reusePool := pool.matchesDirectory(next)
+		var err error
+		if !reusePool {
+			candidatePool, err = next.joinPool(ctx)
+		}
+		var candidate repositoryGeneration
 		if err == nil {
+			candidate = startRepositoryGeneration(ctx, next, candidatePool, sessions, monitor, retryDelay)
 			err = sessions.wait(ctx, targetCount)
+			if err == nil && reusePool {
+				// Candidate listeners are waiting for activation. Keep the
+				// old policy published until every listener is ready.
+				err = pool.updatePolicy(ctx, next.poolPolicy())
+			}
 			if err != nil {
 				candidate.stop()
 			}
 		}
 		if err != nil {
+			if !reusePool {
+				candidatePool.close()
+			}
 			if ctx.Err() != nil {
 				return nil
 			}
 			log.Printf("configuration reload failed: %v; restarting the previous configuration", err)
-			recovered, err := startRepositoryGeneration(ctx, cfg, nil, monitor, retryDelay)
-			if err != nil {
-				return fmt.Errorf("restore previous runner configuration: %w", err)
-			}
-			current = recovered
+			current = startRepositoryGeneration(ctx, cfg, pool, nil, monitor, retryDelay)
 			continue
 		}
 
+		if !reusePool {
+			pool.close()
+			pool = candidatePool
+		}
 		cfg = next
 		current = candidate
 		close(sessions.activate)

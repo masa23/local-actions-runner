@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,14 +19,25 @@ const (
 	poolAdmissionLock = "runner-pool-admission.lock"
 	poolPolicyLock    = "runner-pool-policy.lock"
 	poolPolicyFile    = "runner-pool-policy.json"
+	poolPolicyVersion = 1
 )
 
 var runnerSlotFile = regexp.MustCompile(`^runner-slot(-[1-9][0-9]*)?\.lock$`)
 
 type poolPolicy struct {
+	Version           int `json:"version"`
 	MaxConcurrentJobs int `json:"max_concurrent_jobs"`
 	MaxVCPUsPerVM     int `json:"max_vcpus_per_vm"`
 	MemoryMiB         int `json:"memory_mib"`
+}
+
+func (cfg config) poolPolicy() poolPolicy {
+	return poolPolicy{
+		Version:           poolPolicyVersion,
+		MaxConcurrentJobs: cfg.MaxConcurrentJobs,
+		MaxVCPUsPerVM:     cfg.ResourceLimits.MaxVCPUsPerVM,
+		MemoryMiB:         cfg.ResourceLimits.MemoryMiB,
+	}
 }
 
 type qemuPool struct {
@@ -38,7 +50,7 @@ func (cfg config) joinPool(ctx context.Context) (*qemuPool, error) {
 	if cfg.Backend != "qemu" {
 		return nil, nil
 	}
-	policy := poolPolicy{cfg.MaxConcurrentJobs, cfg.ResourceLimits.MaxVCPUsPerVM, cfg.ResourceLimits.MemoryMiB}
+	policy := cfg.poolPolicy()
 	if policy.MaxConcurrentJobs < 1 || policy.MaxVCPUsPerVM < 1 || policy.MemoryMiB < 1 {
 		return nil, errors.New("QEMU pool limits must be resolved before joining")
 	}
@@ -83,24 +95,82 @@ func (cfg config) joinPool(ctx context.Context) (*qemuPool, error) {
 		if err := checkPoolIdle(cfg.WorkDir); err != nil {
 			return nil, err
 		}
-		data, err := json.Marshal(policy)
-		if err != nil {
+		if err := writePoolPolicy(cfg.WorkDir, policy); err != nil {
 			return nil, err
-		}
-		if err := writePoolFile(path, data); err != nil {
-			return nil, fmt.Errorf("write QEMU pool policy: %w", err)
 		}
 	}
 	// All lease acquisition and conversion is serialized by the admission lock.
-	shared, err := tryFlock(lease, syscall.LOCK_SH)
-	if err != nil {
+	if err := holdSharedPolicy(lease); err != nil {
 		return nil, err
-	}
-	if !shared {
-		return nil, errors.New("could not hold QEMU pool policy lease")
 	}
 	joined = true
 	return &qemuPool{work: cfg.WorkDir, policy: policy, lease: lease}, nil
+}
+
+func (p *qemuPool) matchesDirectory(cfg config) bool {
+	if p == nil || cfg.Backend != "qemu" {
+		return false
+	}
+	current, err := os.Stat(p.work)
+	if err != nil {
+		return false
+	}
+	next, err := os.Stat(cfg.WorkDir)
+	return err == nil && os.SameFile(current, next)
+}
+
+func (p *qemuPool) updatePolicy(ctx context.Context, next poolPolicy) error {
+	if next == p.policy {
+		return nil
+	}
+	admission, err := lockAdmission(ctx, p.work)
+	if err != nil {
+		return err
+	}
+	defer admission.Close()
+
+	exclusive, err := tryFlock(p.lease, syscall.LOCK_EX)
+	// A failed conversion may also release the old shared lock. Restore
+	// it before allowing other controllers to join or change policy.
+	if sharedErr := holdSharedPolicy(p.lease); sharedErr != nil {
+		return errors.Join(err, sharedErr)
+	}
+	if err != nil {
+		return err
+	}
+	if !exclusive {
+		return errors.New("cannot change QEMU pool policy while other controllers are attached")
+	}
+	if err := checkPoolIdle(p.work); err != nil {
+		return err
+	}
+	if err := writePoolPolicy(p.work, next); err != nil {
+		return err
+	}
+	p.policy = next
+	return nil
+}
+
+func holdSharedPolicy(lease *os.File) error {
+	shared, err := tryFlock(lease, syscall.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	if !shared {
+		return errors.New("could not hold QEMU pool policy lease")
+	}
+	return nil
+}
+
+func writePoolPolicy(work string, policy poolPolicy) error {
+	data, err := json.Marshal(policy)
+	if err != nil {
+		return err
+	}
+	if err := writePoolFile(filepath.Join(work, poolPolicyFile), data); err != nil {
+		return fmt.Errorf("write QEMU pool policy: %w", err)
+	}
+	return nil
 }
 
 func (p *qemuPool) close() {
@@ -183,25 +253,29 @@ func (p *qemuPool) tryReserve(ctx context.Context, memoryMiB int) (runnerSlot, s
 			file.Close()
 			return runnerSlot{}, "", err
 		}
-		if available && free.File == nil {
+		if !available {
+			reserved, reservationErr := p.reservedMemory(index)
+			if reservationErr == nil {
+				file.Close()
+				if reserved > p.policy.MemoryMiB-usedMemory {
+					return runnerSlot{}, "", errors.New("active QEMU reservations exceed the pool memory limit")
+				}
+				usedMemory += reserved
+				usedSlots++
+				continue
+			}
+			// The VM can release the slot while its reservation is checked.
+			available, err = tryFlock(file, syscall.LOCK_EX)
+			if err != nil || !available {
+				file.Close()
+				return runnerSlot{}, "", errors.Join(reservationErr, err)
+			}
+		}
+		if free.File == nil {
 			free = runnerSlot{File: file, index: index}
-			continue
+		} else {
+			file.Close()
 		}
-		file.Close()
-		if available {
-			continue
-		}
-		// A concurrent release can make this snapshot conservative. New
-		// reservations cannot change the record under the admission lock.
-		reserved, err := p.reservedMemory(index)
-		if err != nil {
-			return runnerSlot{}, "", err
-		}
-		if reserved > p.policy.MemoryMiB-usedMemory {
-			return runnerSlot{}, "", errors.New("active QEMU reservations exceed the pool memory limit")
-		}
-		usedMemory += reserved
-		usedSlots++
 	}
 	if free.File == nil {
 		return runnerSlot{}, "all VM slots are occupied", nil
@@ -212,10 +286,12 @@ func (p *qemuPool) tryReserve(ctx context.Context, memoryMiB int) (runnerSlot, s
 	if err := ctx.Err(); err != nil {
 		return runnerSlot{}, "", err
 	}
-	if err := writePoolFile(p.reservationPath(free.index), []byte(strconv.Itoa(memoryMiB))); err != nil {
-		return runnerSlot{}, "", fmt.Errorf("record QEMU slot %d memory reservation: %w", free.index, err)
+	reservation, err := p.lockReservation(free.index, memoryMiB)
+	if err != nil {
+		return runnerSlot{}, "", err
 	}
 	slot := free
+	slot.reservation = reservation
 	slot.usedMemoryMiB = usedMemory + memoryMiB
 	slot.usedSlots = usedSlots + 1
 	free = runnerSlot{}
@@ -226,8 +302,41 @@ func (p *qemuPool) reservationPath(index int) string {
 	return filepath.Join(p.work, slotLockName(index)+".memory")
 }
 
+func (p *qemuPool) lockReservation(index, memoryMiB int) (*os.File, error) {
+	path := p.reservationPath(index)
+	if err := writePoolFile(path, []byte(strconv.Itoa(memoryMiB))); err != nil {
+		return nil, fmt.Errorf("record QEMU slot %d memory reservation: %w", index, err)
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open QEMU slot %d memory reservation: %w", index, err)
+	}
+	locked, err := tryFlock(file, syscall.LOCK_EX)
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if !locked {
+		file.Close()
+		return nil, fmt.Errorf("could not lock QEMU slot %d memory reservation", index)
+	}
+	return file, nil
+}
+
 func (p *qemuPool) reservedMemory(index int) (int, error) {
-	data, err := os.ReadFile(p.reservationPath(index))
+	file, err := os.Open(p.reservationPath(index))
+	if err != nil {
+		return 0, fmt.Errorf("read occupied QEMU slot %d memory reservation: %w", index, err)
+	}
+	defer file.Close()
+	free, err := tryFlock(file, syscall.LOCK_SH)
+	if err != nil {
+		return 0, err
+	}
+	if free {
+		return 0, fmt.Errorf("occupied QEMU slot %d has no live memory reservation", index)
+	}
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return 0, fmt.Errorf("read occupied QEMU slot %d memory reservation: %w", index, err)
 	}
