@@ -36,6 +36,17 @@ func TestQEMUUsesTheNetworkOfItsLockedSlot(t *testing.T) {
 	}
 }
 
+func TestQEMUUsesTheScaleSetResources(t *testing.T) {
+	cfg := config{Resources: vmResources{12, 8192}}
+	args := cfg.qemuArgs("q35", "job.qcow2", "jit.sock", "monitor.sock", 0)
+	for flag, want := range map[string]string{"-smp": "12", "-m": "8192"} {
+		index := slices.Index(args, flag)
+		if index < 0 || index+1 == len(args) || args[index+1] != want {
+			t.Fatalf("expected %s %s, got %v", flag, want, args)
+		}
+	}
+}
+
 func TestQEMUImageFailureRemovesJobDirectory(t *testing.T) {
 	if _, _, err := qemuMachine(runtime.GOARCH); err != nil {
 		t.Skip(err)

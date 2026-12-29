@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -20,16 +21,14 @@ import (
 
 type config struct {
 	Backend           string             `yaml:"backend"`
-	MaxConcurrentJobs int                `yaml:"max_concurrent_jobs"`
+	MaxConcurrentJobs int                `yaml:"-"`
 	WorkDir           string             `yaml:"work_dir"`
 	GHPath            string             `yaml:"gh_path"`
 	GHTokenFile       string             `yaml:"gh_token_file"`
 	Repositories      []repositoryConfig `yaml:"repositories"`
-	Resources         struct {
-		VCPUs     int `yaml:"vcpus"`
-		MemoryMiB int `yaml:"memory_mib"`
-	} `yaml:"resources"`
-	Tart struct {
+	Resources         vmResources        `yaml:"-"`
+	ResourceLimits    resourceLimits     `yaml:"-"`
+	Tart              struct {
 		BaseVM           string        `yaml:"base_vm"`
 		ScriptPath       string        `yaml:"script_path"`
 		VMTimeout        time.Duration `yaml:"vm_timeout"`
@@ -45,9 +44,34 @@ type config struct {
 }
 
 type repositoryConfig struct {
-	Repo     string   `yaml:"repo"`
-	ScaleSet string   `yaml:"scale_set"`
-	Labels   []string `yaml:"labels"`
+	Repo             string        `yaml:"repo"`
+	ScaleSet         string        `yaml:"scale_set"`
+	Labels           []string      `yaml:"labels"`
+	ResourceProfiles []vmResources `yaml:"resource_profiles"`
+}
+
+type vmResources struct {
+	VCPUs     yamlInteger `yaml:"vcpus"`
+	MemoryMiB yamlInteger `yaml:"memory_mib"`
+}
+
+type yamlInteger int
+
+func (value *yamlInteger) UnmarshalYAML(node *yaml.Node) error {
+	if node.ShortTag() != "!!int" {
+		return fmt.Errorf("line %d: expected an integer", node.Line)
+	}
+	var parsed int
+	if err := node.Decode(&parsed); err != nil {
+		return err
+	}
+	*value = yamlInteger(parsed)
+	return nil
+}
+
+type resourceLimits struct {
+	MaxVCPUsPerVM int
+	MemoryMiB     int
 }
 
 var (
@@ -69,8 +93,6 @@ func loadConfig(path, work string) (config, error) {
 		return cfg, nil
 	}
 
-	cfg.Resources.VCPUs = 12
-	cfg.Resources.MemoryMiB = 8192
 	cfg.QEMU.JobTimeout = 6 * time.Hour
 	cfg.GHPath = ""
 	file, err := os.Open(path)
@@ -80,7 +102,19 @@ func loadConfig(path, work string) (config, error) {
 	defer file.Close()
 	decoder := yaml.NewDecoder(file)
 	decoder.KnownFields(true)
-	if err := decoder.Decode(&cfg); err != nil {
+	input := struct {
+		*config           `yaml:",inline"`
+		MaxConcurrentJobs *yamlInteger `yaml:"max_concurrent_jobs"`
+		Resources         struct {
+			VCPUs     *yamlInteger `yaml:"vcpus"`
+			MemoryMiB *yamlInteger `yaml:"memory_mib"`
+		} `yaml:"resources"`
+		Limits *struct {
+			MaxVCPUsPerVM *yamlInteger `yaml:"max_vcpus_per_vm"`
+			MemoryMiB     *yamlInteger `yaml:"memory_mib"`
+		} `yaml:"resource_limits"`
+	}{config: &cfg}
+	if err := decoder.Decode(&input); err != nil {
 		return cfg, fmt.Errorf("decode runner configuration: %w", err)
 	}
 	var extra any
@@ -93,6 +127,9 @@ func loadConfig(path, work string) (config, error) {
 	if cfg.Backend != "tart" && cfg.Backend != "qemu" {
 		return cfg, errors.New("backend must be tart or qemu")
 	}
+	if input.MaxConcurrentJobs != nil {
+		cfg.MaxConcurrentJobs = int(*input.MaxConcurrentJobs)
+	}
 	if cfg.Backend == "tart" && cfg.MaxConcurrentJobs != 1 {
 		return cfg, errors.New("max_concurrent_jobs must be 1 for Tart")
 	}
@@ -102,8 +139,35 @@ func loadConfig(path, work string) (config, error) {
 	if !filepath.IsAbs(cfg.WorkDir) || strings.ContainsAny(cfg.WorkDir, ",\n\r") {
 		return cfg, errors.New("work_dir must be an absolute path without commas or line breaks")
 	}
+	cfg.Resources = vmResources{VCPUs: 12, MemoryMiB: 8192}
+	if cfg.Backend == "qemu" {
+		cfg.Resources = vmResources{VCPUs: 8, MemoryMiB: 4096}
+	}
+	if input.Resources.VCPUs != nil {
+		cfg.Resources.VCPUs = *input.Resources.VCPUs
+	}
+	if input.Resources.MemoryMiB != nil {
+		cfg.Resources.MemoryMiB = *input.Resources.MemoryMiB
+	}
 	if cfg.Resources.VCPUs < 1 || cfg.Resources.MemoryMiB < 1 {
 		return cfg, errors.New("resources.vcpus and resources.memory_mib must be positive")
+	}
+	if input.Limits != nil {
+		if cfg.Backend != "qemu" {
+			return cfg, errors.New("resource_limits is only supported for QEMU")
+		}
+		if input.Limits.MaxVCPUsPerVM != nil {
+			cfg.ResourceLimits.MaxVCPUsPerVM = int(*input.Limits.MaxVCPUsPerVM)
+			if cfg.ResourceLimits.MaxVCPUsPerVM < 1 {
+				return cfg, errors.New("resource_limits.max_vcpus_per_vm must be positive")
+			}
+		}
+		if input.Limits.MemoryMiB != nil {
+			cfg.ResourceLimits.MemoryMiB = int(*input.Limits.MemoryMiB)
+			if cfg.ResourceLimits.MemoryMiB < 1 {
+				return cfg, errors.New("resource_limits.memory_mib must be positive")
+			}
+		}
 	}
 	if cfg.GHPath == "" {
 		cfg.GHPath = "/opt/homebrew/bin/gh"
@@ -153,6 +217,20 @@ func loadConfig(path, work string) (config, error) {
 		if cfg.QEMU.Firmware != "" && !filepath.IsAbs(cfg.QEMU.Firmware) {
 			return cfg, errors.New("qemu.firmware must be an absolute path")
 		}
+		if cfg.ResourceLimits.MemoryMiB == 0 {
+			for _, entry := range cfg.Repositories {
+				if len(entry.ResourceProfiles) != 0 {
+					return cfg, errors.New("resource_limits.memory_mib must be set when using resource_profiles")
+				}
+			}
+			if int(cfg.Resources.MemoryMiB) > math.MaxInt/cfg.MaxConcurrentJobs {
+				return cfg, errors.New("default QEMU memory budget is too large")
+			}
+			cfg.ResourceLimits.MemoryMiB = int(cfg.Resources.MemoryMiB) * cfg.MaxConcurrentJobs
+		}
+		if err := cfg.ResourceLimits.checkSize(cfg.Resources); err != nil {
+			return cfg, fmt.Errorf("resources: %w", err)
+		}
 	}
 	if err := cfg.validateRepositories(); err != nil {
 		return cfg, err
@@ -195,6 +273,9 @@ func (cfg *config) validateRepositories() error {
 			}
 		}
 		entry.Labels = unique
+		if err := cfg.validateProfiles(*entry, labels); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -295,6 +376,15 @@ func (cfg *config) prepare() error {
 	}
 	if err := cfg.checkPlatform(); err != nil {
 		return err
+	}
+	if cfg.Backend == "qemu" {
+		cores, err := qemuPhysicalCoreCount()
+		if err != nil {
+			return fmt.Errorf("determine QEMU host physical cores: %w", err)
+		}
+		if err := cfg.applyQEMUCoreLimit(cores); err != nil {
+			return err
+		}
 	}
 	path, err := exec.LookPath(cfg.GHPath)
 	if err != nil {

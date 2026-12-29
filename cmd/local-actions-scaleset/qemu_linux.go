@@ -72,8 +72,8 @@ func (cfg config) qemuArgs(machine, overlay, socket, monitor string, slot int) [
 	mac := 0x474841 + slot
 	args := []string{
 		"-machine", machine + ",accel=kvm", "-cpu", "host",
-		"-smp", strconv.Itoa(cfg.Resources.VCPUs),
-		"-m", strconv.Itoa(cfg.Resources.MemoryMiB),
+		"-smp", strconv.Itoa(int(cfg.Resources.VCPUs)),
+		"-m", strconv.Itoa(int(cfg.Resources.MemoryMiB)),
 		"-nodefaults", "-no-user-config", "-no-reboot", "-display", "none", "-monitor", "none",
 		"-S", "-qmp", "unix:" + monitor + ",server=on,wait=off",
 		"-serial", "stdio",

@@ -24,7 +24,8 @@ tart:
 
 # For Linux, set backend: qemu, work_dir: /var/lib/gha-runner
 # and gh_path: /usr/bin/gh (or the path on that host). Change each scale_set
-# to match the Linux workflows.
+# to match the Linux workflows. Omit resources to use the QEMU defaults
+# of 8 vCPUs and 4096 MiB. See docs/qemu-resource-scheduling.md for profiles.
 qemu:
   base_image: /var/lib/local-actions-images/runner-linux-v1.qcow2
   job_timeout: 6h

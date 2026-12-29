@@ -19,6 +19,7 @@ const (
 )
 
 type jobAdmission struct {
+	pool          *qemuPool
 	mu            sync.Mutex
 	closed        bool
 	pending       context.Context
@@ -123,10 +124,16 @@ func monitorRepositories(ctx context.Context, cfg config, admission *jobAdmissio
 	monitor repositoryMonitor, retryDelay time.Duration,
 ) {
 	var listeners sync.WaitGroup
-	for _, entry := range cfg.Repositories {
+	for _, entry := range cfg.runnerTargets() {
 		listeners.Go(func() {
-			// The repository owns its runner until shutdown, across listener sessions.
-			s := &scaler{provisioner: provisioner{repo: entry.Repo, config: cfg}, admission: admission, reloadSessions: sessions}
+			// The scale set owns its runners until shutdown, across listener sessions.
+			targetConfig := cfg
+			targetConfig.Resources = entry.Resources
+			s := &scaler{
+				provisioner:    provisioner{repo: entry.Repo, config: targetConfig, pool: admission.pool},
+				admission:      admission,
+				reloadSessions: sessions,
+			}
 			defer s.stopWorkers()
 			for ctx.Err() == nil {
 				err := monitor(ctx, entry.Repo, entry.ScaleSet, strings.Join(entry.Labels, ","), s)
@@ -164,15 +171,20 @@ type repositoryGeneration struct {
 
 func startRepositoryGeneration(ctx context.Context, cfg config, sessions *reloadSessions,
 	monitor repositoryMonitor, retryDelay time.Duration,
-) repositoryGeneration {
+) (repositoryGeneration, error) {
+	pool, err := cfg.joinPool(ctx)
+	if err != nil {
+		return repositoryGeneration{}, err
+	}
 	ctx, cancel := context.WithCancel(ctx)
-	admission := &jobAdmission{}
+	admission := &jobAdmission{pool: pool}
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
+		defer pool.close()
 		monitorRepositories(ctx, cfg, admission, sessions, monitor, retryDelay)
 	}()
-	return repositoryGeneration{admission, cancel, stopped}
+	return repositoryGeneration{admission, cancel, stopped}, nil
 }
 
 func (g repositoryGeneration) stop() {
@@ -195,31 +207,44 @@ func (g repositoryGeneration) drain(ctx context.Context) {
 
 func runReloadable(ctx context.Context, cfg config, reload <-chan os.Signal,
 	readConfig func() (config, error), monitor repositoryMonitor, retryDelay time.Duration,
-) {
-	current := startRepositoryGeneration(ctx, cfg, nil, monitor, retryDelay)
+) error {
+	current, err := startRepositoryGeneration(ctx, cfg, nil, monitor, retryDelay)
+	if err != nil {
+		return err
+	}
 	defer func() { current.stop() }()
 	for ctx.Err() == nil {
 		next, changed := waitForConfigChange(ctx, cfg, reload, readConfig)
 		if !changed {
-			return
+			return nil
 		}
 
 		log.Print("configuration reload requested; waiting for admitted jobs to finish")
 		current.drain(ctx)
 		current.stop()
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 
-		sessions := newReloadSessions(len(next.Repositories))
-		candidate := startRepositoryGeneration(ctx, next, sessions, monitor, retryDelay)
-		if err := sessions.wait(ctx, len(next.Repositories)); err != nil {
-			candidate.stop()
+		targetCount := len(next.runnerTargets())
+		sessions := newReloadSessions(targetCount)
+		candidate, err := startRepositoryGeneration(ctx, next, sessions, monitor, retryDelay)
+		if err == nil {
+			err = sessions.wait(ctx, targetCount)
+			if err != nil {
+				candidate.stop()
+			}
+		}
+		if err != nil {
 			if ctx.Err() != nil {
-				return
+				return nil
 			}
 			log.Printf("configuration reload failed: %v; restarting the previous configuration", err)
-			current = startRepositoryGeneration(ctx, cfg, nil, monitor, retryDelay)
+			recovered, err := startRepositoryGeneration(ctx, cfg, nil, monitor, retryDelay)
+			if err != nil {
+				return fmt.Errorf("restore previous runner configuration: %w", err)
+			}
+			current = recovered
 			continue
 		}
 
@@ -228,6 +253,7 @@ func runReloadable(ctx context.Context, cfg config, reload <-chan os.Signal,
 		close(sessions.activate)
 		log.Printf("configuration reloaded (%d repositories connected)", len(cfg.Repositories))
 	}
+	return nil
 }
 
 func waitForConfigChange(ctx context.Context, current config, reload <-chan os.Signal,
