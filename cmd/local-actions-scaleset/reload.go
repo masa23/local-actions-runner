@@ -19,6 +19,7 @@ const (
 )
 
 type jobAdmission struct {
+	pool          *qemuPool
 	mu            sync.Mutex
 	closed        bool
 	pending       context.Context
@@ -123,10 +124,16 @@ func monitorRepositories(ctx context.Context, cfg config, admission *jobAdmissio
 	monitor repositoryMonitor, retryDelay time.Duration,
 ) {
 	var listeners sync.WaitGroup
-	for _, entry := range cfg.Repositories {
+	for _, entry := range cfg.runnerTargets() {
 		listeners.Go(func() {
-			// The repository owns its runner until shutdown, across listener sessions.
-			s := &scaler{provisioner: provisioner{repo: entry.Repo, config: cfg}, admission: admission, reloadSessions: sessions}
+			// The scale set owns its runners until shutdown, across listener sessions.
+			targetConfig := cfg
+			targetConfig.Resources = entry.Resources
+			s := &scaler{
+				provisioner:    provisioner{repo: entry.Repo, config: targetConfig, pool: admission.pool},
+				admission:      admission,
+				reloadSessions: sessions,
+			}
 			defer s.stopWorkers()
 			for ctx.Err() == nil {
 				err := monitor(ctx, entry.Repo, entry.ScaleSet, strings.Join(entry.Labels, ","), s)
@@ -162,11 +169,11 @@ type repositoryGeneration struct {
 	stopped   <-chan struct{}
 }
 
-func startRepositoryGeneration(ctx context.Context, cfg config, sessions *reloadSessions,
+func startRepositoryGeneration(ctx context.Context, cfg config, pool *qemuPool, sessions *reloadSessions,
 	monitor repositoryMonitor, retryDelay time.Duration,
 ) repositoryGeneration {
 	ctx, cancel := context.WithCancel(ctx)
-	admission := &jobAdmission{}
+	admission := &jobAdmission{pool: pool}
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -195,39 +202,70 @@ func (g repositoryGeneration) drain(ctx context.Context) {
 
 func runReloadable(ctx context.Context, cfg config, reload <-chan os.Signal,
 	readConfig func() (config, error), monitor repositoryMonitor, retryDelay time.Duration,
-) {
-	current := startRepositoryGeneration(ctx, cfg, nil, monitor, retryDelay)
+) error {
+	pool, err := cfg.joinPool(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { pool.close() }()
+	current := startRepositoryGeneration(ctx, cfg, pool, nil, monitor, retryDelay)
 	defer func() { current.stop() }()
 	for ctx.Err() == nil {
 		next, changed := waitForConfigChange(ctx, cfg, reload, readConfig)
 		if !changed {
-			return
+			return nil
 		}
 
 		log.Print("configuration reload requested; waiting for admitted jobs to finish")
 		current.drain(ctx)
 		current.stop()
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 
-		sessions := newReloadSessions(len(next.Repositories))
-		candidate := startRepositoryGeneration(ctx, next, sessions, monitor, retryDelay)
-		if err := sessions.wait(ctx, len(next.Repositories)); err != nil {
-			candidate.stop()
+		targetCount := len(next.runnerTargets())
+		sessions := newReloadSessions(targetCount)
+		candidatePool := pool
+		reusePool := pool.matchesDirectory(next)
+		var err error
+		if !reusePool {
+			candidatePool, err = next.joinPool(ctx)
+		}
+		var candidate repositoryGeneration
+		if err == nil {
+			candidate = startRepositoryGeneration(ctx, next, candidatePool, sessions, monitor, retryDelay)
+			err = sessions.wait(ctx, targetCount)
+			if err == nil && reusePool {
+				// Candidate listeners are waiting for activation. Keep the
+				// old policy published until every listener is ready.
+				err = pool.updatePolicy(ctx, next.poolPolicy())
+			}
+			if err != nil {
+				candidate.stop()
+			}
+		}
+		if err != nil {
+			if !reusePool {
+				candidatePool.close()
+			}
 			if ctx.Err() != nil {
-				return
+				return nil
 			}
 			log.Printf("configuration reload failed: %v; restarting the previous configuration", err)
-			current = startRepositoryGeneration(ctx, cfg, nil, monitor, retryDelay)
+			current = startRepositoryGeneration(ctx, cfg, pool, nil, monitor, retryDelay)
 			continue
 		}
 
+		if !reusePool {
+			pool.close()
+			pool = candidatePool
+		}
 		cfg = next
 		current = candidate
 		close(sessions.activate)
 		log.Printf("configuration reloaded (%d repositories connected)", len(cfg.Repositories))
 	}
+	return nil
 }
 
 func waitForConfigChange(ctx context.Context, current config, reload <-chan os.Signal,

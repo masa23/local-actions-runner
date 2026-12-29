@@ -9,9 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -53,8 +53,17 @@ func main() {
 		})
 	}
 	if *checkConfig {
-		fmt.Printf("backend=%s max_concurrent_jobs=%d vcpus=%d memory_mib=%d repositories=%d\n",
+		fmt.Printf("backend=%s max_concurrent_jobs=%d vcpus=%d memory_mib=%d repositories=%d",
 			cfg.Backend, cfg.MaxConcurrentJobs, cfg.Resources.VCPUs, cfg.Resources.MemoryMiB, len(cfg.Repositories))
+		if cfg.Backend == "qemu" {
+			cpuLimit := "physical-cores"
+			if cfg.ResourceLimits.MaxVCPUsPerVM != 0 {
+				cpuLimit = strconv.Itoa(cfg.ResourceLimits.MaxVCPUsPerVM)
+			}
+			fmt.Printf(" max_vcpus_per_vm=%s total_memory_mib=%d scale_sets=%d",
+				cpuLimit, cfg.ResourceLimits.MemoryMiB, len(cfg.runnerTargets()))
+		}
+		fmt.Println()
 		return
 	}
 	if cfg.Repositories == nil && (!repositoryName.MatchString(*repo) || *name == "") {
@@ -69,7 +78,7 @@ func main() {
 		reload := make(chan os.Signal, 1)
 		signal.Notify(reload, syscall.SIGHUP)
 		defer signal.Stop(reload)
-		runReloadable(ctx, cfg, reload, func() (config, error) {
+		err := runReloadable(ctx, cfg, reload, func() (config, error) {
 			next, err := loadConfig(*configPath, *work)
 			if err != nil {
 				return config{}, err
@@ -85,10 +94,18 @@ func main() {
 			}
 			return next, nil
 		}, listen, 30*time.Second)
+		if err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	cfg.Repositories = []repositoryConfig{{Repo: *repo, ScaleSet: *name, Labels: strings.Split(*labels, ",")}}
-	monitorRepositories(ctx, cfg, &jobAdmission{}, nil, listen, 30*time.Second)
+	pool, err := cfg.joinPool(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.close()
+	monitorRepositories(ctx, cfg, &jobAdmission{pool: pool}, nil, listen, 30*time.Second)
 }
 
 func (cfg config) ghOutput(ctx context.Context, args ...string) (string, error) {
@@ -182,8 +199,8 @@ func checkScaleSetLabels(existing, desired *scaleset.RunnerScaleSet) error {
 }
 
 func (cfg config) checkRepositoryAccess(ctx context.Context) error {
-	canonical := make(map[string]bool, len(cfg.Repositories))
-	for _, entry := range cfg.Repositories {
+	canonical := make(map[string]string, len(cfg.Repositories))
+	for _, entry := range cfg.runnerTargets() {
 		checkCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		setup, err := cfg.inspectScaleSet(checkCtx, entry.Repo, entry.ScaleSet, strings.Join(entry.Labels, ","))
 		cancel()
@@ -191,10 +208,10 @@ func (cfg config) checkRepositoryAccess(ctx context.Context) error {
 			return fmt.Errorf("preflight for %s: %w", entry.Repo, err)
 		}
 		key := strings.ToLower(setup.repo)
-		if canonical[key] {
+		if previous, exists := canonical[key]; exists && previous != entry.Repo {
 			return fmt.Errorf("configuration resolves to the same repository more than once: %s", setup.repo)
 		}
-		canonical[key] = true
+		canonical[key] = entry.Repo
 	}
 	return nil
 }
@@ -238,7 +255,7 @@ func listen(ctx context.Context, repo, name, labels string, s *scaler) error {
 	if s.setID != set.ID || !strings.EqualFold(s.repo, setup.repo) {
 		s.acquiredOffers = nil
 	}
-	s.provisioner = provisioner{repo: setup.repo, config: cfg, setID: set.ID}
+	s.repo, s.setID = setup.repo, set.ID
 	s.session = session
 	s.sessionCtx = sessionCtx
 	s.offers = nil
@@ -316,6 +333,7 @@ type provisioner struct {
 	repo   string
 	config config
 	setID  int
+	pool   *qemuPool
 }
 
 func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMessage) error {
@@ -674,7 +692,18 @@ func (s *scaler) startWorker(ctx context.Context, offer jobOffer) {
 
 type runnerSlot struct {
 	*os.File
-	index int
+	reservation   *os.File
+	index         int
+	usedSlots     int
+	usedMemoryMiB int
+}
+
+func (s runnerSlot) Close() error {
+	err := s.File.Close()
+	if s.reservation != nil {
+		err = errors.Join(err, s.reservation.Close())
+	}
+	return err
 }
 
 func waitForRunnerSlot(ctx context.Context, work string, count int) (runnerSlot, error) {
@@ -682,20 +711,16 @@ func waitForRunnerSlot(ctx context.Context, work string, count int) (runnerSlot,
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		for index := range count {
-			name := "runner-slot.lock"
-			if index > 0 {
-				name = fmt.Sprintf("runner-slot-%d.lock", index)
-			}
-			lock, err := os.OpenFile(filepath.Join(work, name), os.O_CREATE|os.O_RDWR, 0600)
+			lock, err := openPoolLock(work, slotLockName(index))
 			if err != nil {
-				return runnerSlot{}, fmt.Errorf("open shared runner lock: %w", err)
+				return runnerSlot{}, err
 			}
-			err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-			if err == nil {
+			locked, err := tryFlock(lock, syscall.LOCK_EX)
+			if locked {
 				return runnerSlot{File: lock, index: index}, nil
 			}
 			lock.Close()
-			if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			if err != nil {
 				return runnerSlot{}, fmt.Errorf("lock shared runner slot: %w", err)
 			}
 		}
@@ -707,10 +732,19 @@ func waitForRunnerSlot(ctx context.Context, work string, count int) (runnerSlot,
 	return runnerSlot{}, ctx.Err()
 }
 
+func (s provisioner) reserveSlot(ctx context.Context, runID int64) (runnerSlot, error) {
+	if s.pool == nil {
+		return waitForRunnerSlot(ctx, s.config.WorkDir, max(1, s.config.MaxConcurrentJobs))
+	}
+	return s.pool.reserve(ctx, s.config.Resources, func(reason string) {
+		log.Printf("%s: run %d waiting for a QEMU slot: %s (%d MiB requested)", s.repo, runID, reason, s.config.Resources.MemoryMiB)
+	})
+}
+
 func (s provisioner) runWorker(ctx, pendingCtx context.Context, name string,
 	offer jobOffer, session listener.Client, acquired, jitReady chan<- struct{},
 ) error {
-	slot, err := waitForRunnerSlot(pendingCtx, s.config.WorkDir, max(1, s.config.MaxConcurrentJobs))
+	slot, err := s.reserveSlot(pendingCtx, offer.workflowRunID)
 	if err != nil {
 		if pendingCtx.Err() != nil {
 			return errOfferInterrupted
@@ -777,6 +811,11 @@ func (s provisioner) runWorker(ctx, pendingCtx context.Context, name string,
 	}
 	close(jitReady)
 	log.Printf("%s: provisioning a %s VM for %s", s.repo, s.config.Backend, name)
+	if s.pool != nil {
+		log.Printf("%s: scale set %d reserved %d vCPUs and %d MiB for %s (slot %d; at reservation: %d/%d VMs, %d/%d MiB)",
+			s.repo, s.setID, s.config.Resources.VCPUs, s.config.Resources.MemoryMiB, name, slot.index,
+			slot.usedSlots, s.pool.policy.MaxConcurrentJobs, slot.usedMemoryMiB, s.pool.policy.MemoryMiB)
+	}
 	if err := s.config.runVM(ctx, s.repo, jit.EncodedJITConfig, slot); err != nil {
 		s.removeAbortedRunner(client, name)
 		if ctx.Err() != nil {

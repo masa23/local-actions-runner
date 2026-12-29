@@ -129,8 +129,15 @@ func TestReloadDrainsAdmittedRunner(t *testing.T) {
 func TestReloadActivatesOnlyAfterEveryFirstPoll(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	old := config{Repositories: []repositoryConfig{{Repo: "owner/old"}}}
-	next := config{MaxConcurrentJobs: 1, Repositories: []repositoryConfig{{Repo: "owner/one"}, {Repo: "owner/two"}}}
+	old := testPoolConfig(t, 1, 4096)
+	old.Resources = vmResources{8, 4096}
+	old.Repositories = []repositoryConfig{{Repo: "owner/old"}}
+	next := old
+	next.ResourceLimits.MemoryMiB = 8192
+	next.Repositories = []repositoryConfig{{
+		Repo: "owner/new", ScaleSet: "standard",
+		ResourceProfiles: []vmResources{{12, 8192}},
+	}}
 	reload := make(chan os.Signal, 1)
 	oldListening := make(chan struct{})
 	oldStopped := make(chan struct{})
@@ -143,7 +150,7 @@ func TestReloadActivatesOnlyAfterEveryFirstPoll(t *testing.T) {
 	go func() {
 		defer close(done)
 		runReloadable(ctx, old, reload, func() (config, error) { return next, nil },
-			func(ctx context.Context, repo, _, _ string, s *scaler) error {
+			func(ctx context.Context, repo, name, _ string, s *scaler) error {
 				if repo == "owner/old" {
 					defer close(oldStopped)
 					close(oldListening)
@@ -155,17 +162,20 @@ func TestReloadActivatesOnlyAfterEveryFirstPoll(t *testing.T) {
 				default:
 					t.Error("candidate polled before the previous generation stopped")
 				}
+				if s.pool == nil {
+					t.Error("the candidate listener has no shared pool")
+				}
 				first := true
 				s.setID = 1
 				s.session = reloadTestClient{
 					poll: func(ctx context.Context) (*scaleset.RunnerScaleSetMessage, error) {
 						if !first {
-							active <- repo
+							active <- name
 							<-ctx.Done()
 							return nil, ctx.Err()
 						}
 						first = false
-						if repo == "owner/one" {
+						if name == "standard" {
 							firstPollReturned <- s.reloadSessions
 							return &scaleset.RunnerScaleSetMessage{MessageID: 21}, nil
 						}
@@ -197,20 +207,25 @@ func TestReloadActivatesOnlyAfterEveryFirstPoll(t *testing.T) {
 		t.Fatal("first candidate poll did not return")
 	}
 	select {
-	case repo := <-active:
-		t.Fatalf("%s started another poll before the second repository's first poll returned", repo)
+	case name := <-active:
+		t.Fatalf("%s started another poll before the profile scale set's first poll returned", name)
 	case id := <-acknowledged:
 		t.Fatalf("message %d was acknowledged before the candidate generation activated", id)
 	case <-time.After(30 * time.Millisecond):
 	}
 	close(releaseSecond)
-	for range next.Repositories {
+	for range next.runnerTargets() {
 		select {
 		case <-active:
 		case <-ctx.Done():
 			t.Fatal("candidate generation did not activate")
 		}
 	}
+	peer, err := next.joinPool(ctx)
+	if err != nil {
+		t.Fatalf("new pool policy was not published after activation: %v", err)
+	}
+	peer.close()
 	select {
 	case id := <-acknowledged:
 		if id != 21 {
@@ -230,8 +245,11 @@ func TestReloadActivatesOnlyAfterEveryFirstPoll(t *testing.T) {
 func TestReloadRestartsPreviousGenerationAfterFirstPollFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	old := config{Repositories: []repositoryConfig{{Repo: "owner/old"}}}
-	next := config{MaxConcurrentJobs: 1, Repositories: []repositoryConfig{{Repo: "owner/one"}, {Repo: "owner/two"}}}
+	old := testPoolConfig(t, 1, 4096)
+	old.Repositories = []repositoryConfig{{Repo: "owner/old"}}
+	next := old
+	next.ResourceLimits.MemoryMiB = 8192
+	next.Repositories = []repositoryConfig{{Repo: "owner/one"}, {Repo: "owner/two"}}
 	reload := make(chan os.Signal, 1)
 	oldListening := make(chan struct{}, 2)
 	firstCandidate := make(chan struct{})
@@ -269,6 +287,10 @@ func TestReloadRestartsPreviousGenerationAfterFirstPollFailure(t *testing.T) {
 					s.session = reloadTestClient{poll: func(ctx context.Context) (*scaleset.RunnerScaleSetMessage, error) {
 						select {
 						case <-firstCandidate:
+							if peer, err := next.joinPool(ctx); err == nil {
+								peer.close()
+								t.Error("a peer joined the candidate policy before activation")
+							}
 							return nil, errors.New("candidate message queue unavailable")
 						case <-ctx.Done():
 							return nil, ctx.Err()

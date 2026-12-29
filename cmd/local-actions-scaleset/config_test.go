@@ -55,8 +55,11 @@ func TestLoadRunnerConfig(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || cfg.Backend != tc.backend || cfg.MaxConcurrentJobs != max(1, tc.jobs) ||
-				cfg.Resources.VCPUs != 12 || cfg.Resources.MemoryMiB != 8192 {
+			wantSize := vmResources{VCPUs: 12, MemoryMiB: 8192}
+			if tc.backend == "qemu" {
+				wantSize = vmResources{VCPUs: 8, MemoryMiB: 4096}
+			}
+			if err != nil || cfg.Backend != tc.backend || cfg.MaxConcurrentJobs != max(1, tc.jobs) || cfg.Resources != wantSize {
 				t.Fatalf("unexpected config: %+v, %v", cfg, err)
 			}
 		})

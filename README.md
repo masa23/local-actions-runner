@@ -8,8 +8,8 @@
 | --- | --- |
 | バックエンド | Apple Silicon Mac の Tart、または Linux の QEMU/KVM。YAML の `backend` で選択 |
 | リポジトリ | 1プロセスで `repositories` に列挙した非公開リポジトリを監視 |
-| 同時実行 | リポジトリ合計で Tart は1ジョブ、QEMU はホストに用意したスロットの範囲で `max_concurrent_jobs` を設定。ホスト内のコントローラーは同じローカル `work_dir` とスロット構成を共有 |
-| VM の既定値 | 12 vCPU・8 GiB（8192 MiB）。YAML の `resources` で変更可能 |
+| 同時実行 | Tart は1ジョブ。QEMU はホスト全体の `max_concurrent_jobs` と合計メモリ上限で制御。同じホストのコントローラーはローカル `work_dir` と上限設定を共有 |
+| VM の既定値 | Tart は12 vCPU・8 GiB。QEMU は8 vCPU・4 GiB。YAML の `resources` で変更可能 |
 | ディスク | Tart はベース VM の APFS クローン、QEMU は読み取り専用ベース QCOW2 に対するジョブ専用オーバーレイ |
 | 設定の反映 | `SIGHUP` で再読込。実行中のジョブと VM の後片付けが終わってから、候補設定の全リポジトリの初回ポーリング応答を最大3分待機。失敗または時間切れの場合は旧設定で監視を再開 |
 | 切断時 | GitHub の監視接続が切れた場合は、実行中 VM を維持したまま再接続。再接続時に割り当て件数だけが返った場合は、ジョブの個別通知を待つ |
@@ -278,8 +278,8 @@ gh_path: /usr/bin/gh
 gh_token_file: /etc/local-actions/github-token
 max_concurrent_jobs: 1
 resources:
-  vcpus: 12
-  memory_mib: 8192
+  vcpus: 8
+  memory_mib: 4096
 repositories:
   - repo: OWNER/REPO
     scale_set: local-linux-scale
@@ -288,6 +288,8 @@ qemu:
   firmware: /usr/share/AAVMF/AAVMF_CODE.fd
   job_timeout: 6h
 ```
+
+QEMU では `resource_limits.memory_mib` で全ジョブのメモリ割り当ての合計を、`resource_limits.max_vcpus_per_vm` で1台あたりの vCPU 数を制限できます。複数 VM の合計 vCPU はオーバーコミットできます。ジョブごとのサイズを `runs-on: [local-linux-sized, cpu-12, ram-8g]` のように指定するには、リポジトリに対応する `resource_profiles` を定義します。[設定例と共有上限の仕組み](docs/qemu-resource-scheduling.md)
 
 ホスト側に2つの systemd ユニットを配置します。最初のユニットの `enp2s0` は実際の uplink に置き換えます。この構成では systemd がネットワークを準備するため、先に `setup` を手動実行する必要はありません。
 
