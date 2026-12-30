@@ -13,6 +13,8 @@
 | ディスク | Tart はベース VM の APFS クローン、QEMU は読み取り専用ベース QCOW2 に対するジョブ専用オーバーレイ |
 | 設定の反映 | `SIGHUP` で再読込。実行中のジョブと VM の後片付けが終わってから、候補設定の全リポジトリの初回ポーリング応答を最大3分待機。失敗または時間切れの場合は旧設定で監視を再開 |
 | 切断時 | GitHub の監視接続が切れた場合は、実行中 VM を維持したまま再接続。再接続時に割り当て件数だけが返った場合は、ジョブの個別通知を待つ |
+| 終了済みの割当 | 共有スロットの確保後、VM 起動前にワークフローの状態を再確認。完了済みの割当は確認済みとして処理し、再配送されても VM を起動しない。同じ run ID の再実行は現在の状態で判断 |
+| ジョブ待ち VM の回収 | Runner 個別の状態を30秒間隔で確認し、一覧取得と API 障害時の再試行待ちは同じリポジトリ内で共有。5分間継続して online・非 busy、または登録なしの場合は、キャッシュを使わず実行中・待機中ジョブと Runner の状態を再確認して回収。API 障害・offline・busy の場合は保持 |
 | Tart の実行上限 | VM の準備から Runner 終了まで既定で7時間。 `tart.vm_timeout` で変更可能 |
 | QEMU の終了待ち | JIT 設定を渡した後にゲストの終了通知を待つ上限は既定で6時間。`qemu.job_timeout` で変更可能 |
 
@@ -389,6 +391,7 @@ sudo systemctl reload local-actions-scaleset
 
 - `listening on scale set` は、各リポジトリで最初のポーリングが成功すると出ます。
 - `provisioning a ... VM`、`reported succeeded`、`runner VM stopped and deleted` が、起動・成功・後片付けの目印です。
+- `skipping completed run` は終了済みの割当を再確認して除外した記録です。`retiring runner` は Runner 個別の待機状態とジョブの割当を確認して回収した記録です。Scale Set 全体の割当数だけでは VM を停止しません。
 - 候補側の受付を再開すると `configuration reloaded` が出ます。設定検査に失敗すると `configuration reload rejected`、候補側の停止後に旧設定で再開する場合は `configuration reload failed` が出ます。復旧時は各リポジトリの `listening on scale set` を確認します。
 - `repositories` から外したリポジトリは、反映後に監視対象から外れます。GitHub 上の Scale Set を廃止する場合は、その名前を指定するワークフローも合わせて見直します。
 - VM の起動や JIT 接続が失敗した場合は、GitHub 上で対象ジョブの状態と Runner の登録状態を確認します。再接続で個別通知が届かずジョブが待ち続ける場合は、対象ジョブに実行中の Runner がいないことを確認し、GitHub の画面からジョブを再実行します。
