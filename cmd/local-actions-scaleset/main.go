@@ -326,10 +326,11 @@ type scaler struct {
 }
 
 type provisioner struct {
-	repo   string
-	config config
-	setID  int
-	pool   *qemuPool
+	repo          string
+	config        config
+	setID         int
+	pool          *qemuPool
+	activityCache *runnerActivityCache
 }
 
 func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMessage) error {

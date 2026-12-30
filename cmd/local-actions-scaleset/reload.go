@@ -124,13 +124,26 @@ func monitorRepositories(ctx context.Context, cfg config, admission *jobAdmissio
 	monitor repositoryMonitor, retryDelay time.Duration,
 ) {
 	var listeners sync.WaitGroup
+	activityCaches := make(map[string]*runnerActivityCache)
+	defer func() {
+		for _, cache := range activityCaches {
+			cache.close()
+		}
+	}()
 	for _, entry := range cfg.runnerTargets() {
+		key := strings.ToLower(entry.Repo)
+		cache := activityCaches[key]
+		if cache == nil {
+			loader := provisioner{repo: entry.Repo, config: cfg}
+			cache = newRunnerActivityCache(ctx, loader.loadRunnerActivities)
+			activityCaches[key] = cache
+		}
 		listeners.Go(func() {
 			// The scale set owns its runners until shutdown, across listener sessions.
 			targetConfig := cfg
 			targetConfig.Resources = entry.Resources
 			s := &scaler{
-				provisioner:    provisioner{repo: entry.Repo, config: targetConfig, pool: admission.pool},
+				provisioner:    provisioner{repo: entry.Repo, config: targetConfig, pool: admission.pool, activityCache: cache},
 				admission:      admission,
 				reloadSessions: sessions,
 			}

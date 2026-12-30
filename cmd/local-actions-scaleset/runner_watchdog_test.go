@@ -121,7 +121,7 @@ func TestWatchRunnerRequiresContinuousConfirmedInactivity(t *testing.T) {
 				minute := test.minutes[min(calls-1, len(test.minutes)-1)]
 				return time.Unix(0, 0).Add(time.Duration(minute) * time.Minute)
 			}
-			watchRunnerActivity(context.Background(), ticks, 5*time.Minute, clock, lookup,
+			watchRunnerActivity(context.Background(), ticks, 5*time.Minute, clock, lookup, lookup,
 				func(context.Context, *runnerActivity) error { stopped = true; return nil })
 			if stopped != test.wantStop || calls != len(test.responses) {
 				t.Fatalf("stopped = %t, calls = %d; want stopped %t, calls %d", stopped, calls, test.wantStop, len(test.responses))
@@ -142,11 +142,11 @@ func TestFailedRunnerRetirementReceivesNewGracePeriod(t *testing.T) {
 		minute := []int{0, 5, 5, 6}[lookups-1]
 		return time.Unix(0, 0).Add(time.Duration(minute) * time.Minute)
 	}
-	watchRunnerActivity(context.Background(), ticks, 5*time.Minute, clock,
-		func(context.Context) (*runnerActivity, error) {
-			lookups++
-			return testRunnerActivity(1, "online", false), nil
-		},
+	lookup := func(context.Context) (*runnerActivity, error) {
+		lookups++
+		return testRunnerActivity(1, "online", false), nil
+	}
+	watchRunnerActivity(context.Background(), ticks, 5*time.Minute, clock, lookup, lookup,
 		func(context.Context, *runnerActivity) error { retirements++; return errors.New("remove denied") })
 	if retirements != 1 {
 		t.Fatalf("failed retirement retried without a new grace period: %d attempts", retirements)
@@ -162,11 +162,11 @@ func TestWatchRunnerUsesObservationTimeInsteadOfBufferedTickTime(t *testing.T) {
 	clock := func() time.Time {
 		return time.Unix(0, 0).Add(time.Duration(lookups-1) * 5 * time.Minute)
 	}
-	watchRunnerActivity(context.Background(), ticks, 5*time.Minute, clock,
-		func(context.Context) (*runnerActivity, error) {
-			lookups++
-			return testRunnerActivity(1, "online", false), nil
-		},
+	lookup := func(context.Context) (*runnerActivity, error) {
+		lookups++
+		return testRunnerActivity(1, "online", false), nil
+	}
+	watchRunnerActivity(context.Background(), ticks, 5*time.Minute, clock, lookup, lookup,
 		func(context.Context, *runnerActivity) error { retirements++; return nil })
 	if retirements != 1 {
 		t.Fatalf("buffered tick timestamps replaced observation time: %d retirements", retirements)
@@ -283,5 +283,82 @@ esac
 				t.Fatalf("active = %t, error = %v; want active %t, error %t", active, err, test.wantActive, test.wantErr)
 			}
 		})
+	}
+}
+
+func TestCachedInactivityRequiresUncachedRetirementConfirmation(t *testing.T) {
+	dir := t.TempDir()
+	gh := filepath.Join(dir, "fake-github-cli")
+	if err := os.WriteFile(gh, []byte(`#!/bin/sh
+printf '%s\n' '{"id":1,"name":"runner","status":"online","busy":true}'
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := provisioner{repo: "owner/repo", config: config{GHPath: gh}}
+	loads := 0
+	cache := newRunnerActivityCache(t.Context(), func(context.Context) (runnerActivitySnapshot, error) {
+		loads++
+		return runnerActivitySnapshot{"runner": testRunnerActivity(1, "online", false)}, nil
+	})
+	defer cache.close()
+	// Keep the monitoring snapshot valid while advancing the inactivity clock.
+	// A retirement confirmation must see the fresh busy response, not this idle
+	// snapshot, even when every ordinary observation reuses the same cache entry.
+	cache.clock = func() time.Time { return time.Unix(0, 0) }
+	ticks := make(chan time.Time, 2)
+	ticks <- time.Time{}
+	ticks <- time.Time{}
+	close(ticks)
+	observations, confirmations := 0, 0
+	lookup := func(ctx context.Context) (*runnerActivity, error) {
+		observations++
+		return cache.lookup(ctx, "runner")
+	}
+	clock := func() time.Time { return time.Unix(0, 0).Add(time.Duration(observations-1) * runnerIdleTimeout) }
+	retired := false
+	watchRunnerActivity(t.Context(), ticks, runnerIdleTimeout, clock, lookup,
+		func(ctx context.Context) (*runnerActivity, error) {
+			confirmations++
+			return s.runnerActivity(ctx, "runner")
+		},
+		func(context.Context, *runnerActivity) error { retired = true; return nil })
+	if retired || loads != 1 || confirmations != 1 {
+		t.Fatalf("retired=%t, shared loads=%d, fresh confirmations=%d", retired, loads, confirmations)
+	}
+}
+
+func TestRunnerJobInspectionRechecksRunWhenItStarts(t *testing.T) {
+	dir := t.TempDir()
+	gh := filepath.Join(dir, "fake-github-cli")
+	if err := os.WriteFile(gh, []byte(`#!/bin/sh
+printf '%s\n' "$4" >> "${0%/*}/calls"
+case "$4" in
+repos/owner/repo/actions/runs\?status=queued\&per_page=100)
+  printf '%s\n' '{"id":41,"status":"queued"}' ;;
+repos/owner/repo/actions/runs\?status=in_progress\&per_page=100)
+  printf '%s\n' '{"id":41,"status":"in_progress"}' ;;
+repos/owner/repo/actions/runs/41/jobs\?per_page=100)
+  if [ -f "${0%/*}/job-was-unassigned" ]; then
+    printf '%s\n' '{"id":1,"status":"in_progress","runner_name":"runner"}'
+  else
+    touch "${0%/*}/job-was-unassigned"
+    printf '%s\n' '{"id":1,"status":"queued","runner_name":null}'
+  fi ;;
+*) exit 90 ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := provisioner{repo: "owner/repo", config: config{GHPath: gh}}
+	active, err := s.runnerHasActiveJob(t.Context(), "runner")
+	if err != nil || !active {
+		t.Fatalf("job assigned between queued and in-progress inspection was missed: active=%t, error=%v", active, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checks := strings.Count(string(data), "repos/owner/repo/actions/runs/41/jobs?per_page=100"); checks != 2 {
+		t.Fatalf("run was not freshly inspected in both states: %d job checks", checks)
 	}
 }
