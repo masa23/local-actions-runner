@@ -407,11 +407,11 @@ sudo systemctl reload local-actions-scaleset
 
 GitHub ホステッドランナーの Ubuntu x64 と macOS ARM64 で、シェルの構文検査、`go vet`、競合検出付き Go テスト、ネイティブビルドを実行します。Ubuntu では Linux ARM64 のクロスビルドと QEMU ネットワークの復旧試験、macOS では Tart クローンの回収と認証分離のモック試験も行います。Tart や QEMU による実ジョブの検証は別途必要です。 [CI の設定](.github/workflows/ci.yaml)
 
-リリースを準備するときは、GitHub の **Actions → CI とリリース準備 → Run workflow** で `main` を選び、`prepare_release` を有効にして実行します。この実行の CI が成功し、検証したコミットが引き続き `main` の先頭である場合に [tagpr](https://github.com/Songmu/tagpr/tree/v1.22.0) が日本語のリリース PR を作成または更新します。通常の push、PR、既定の手動実行では CI のみが動きます。
+`main` への push で Linux・macOS の CI が成功すると、[tagpr](https://github.com/Songmu/tagpr/tree/v1.22.0) が日本語のリリース PR を自動で作成または更新します。PR の CI と手動実行ではテスト・ビルドを行い、リリース処理は実行しません。
 
-リリース PR の差分と CI の結果を確認してマージします。リリースを確定するときは、マージ後の `main` で `prepare_release` を再度有効にして手動実行します。CI の成功後に tagpr が `v` 付きのバージョンタグと GitHub Release を作成します。配布物は GitHub が生成するソースアーカイブです。
+リリース PR の差分と CI の結果を確認してマージします。そのマージによる `main` への push でも CI と tagpr が実行され、`v` 付きのバージョンタグと GitHub Release を自動で作成します。手動のリリース実行は不要です。配布物は GitHub が生成するソースアーカイブです。
 
-CI の開始から tagpr の直前までに `main` が更新されると、「リリース処理を中断しました」というエラーで終了します。Actions の **Run workflow** から最新の `main` を選び直し、`prepare_release` を有効にして新しく実行してください。以前の実行を再試行すると同じコミットが使われます。 [再実行時に使われるコミット](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+CI の開始から tagpr の直前までに `main` が更新されると、古い実行は tagpr をスキップします。最新の push の CI 成功後に、そのコミットでリリース処理を実行します。
 
 tagpr には標準の `GITHUB_TOKEN` を使います。リポジトリの **Settings → Actions → General → Workflow permissions** で **Allow GitHub Actions to create and approve pull requests** を許可する必要があります。リリースジョブはタグと Release の書き込み、PR の作成と更新、マージ済み PR の情報取得に必要な権限を持ちます。bot が作成・更新した PR の CI は、書き込み権限のあるユーザーによる承認が必要です。 [ワークフローの権限設定](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#preventing-github-actions-from-creating-or-approving-pull-requests) · [bot の PR でのワークフロー起動](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow)
 

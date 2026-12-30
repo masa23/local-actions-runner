@@ -1,4 +1,4 @@
-name: CI とリリース準備
+name: CI とリリース
 
 on:
   pull_request:
@@ -6,11 +6,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      prepare_release:
-        description: リリース PR の準備、またはマージ済み PR のタグとリリースの作成
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -63,7 +58,7 @@ jobs:
   tagpr:
     name: リリースプルリクエストの管理
     needs: test
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.prepare_release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
@@ -79,15 +74,21 @@ jobs:
         with:
           fetch-depth: 0
       - name: 検証したコミットが main の先頭か確認
+        id: release_head
         shell: bash
         run: |
+          set -euo pipefail
           remote_ref=$(git ls-remote --exit-code origin refs/heads/main)
           read -r remote_sha _ <<< "$remote_ref"
-          if [[ "$remote_sha" != "$GITHUB_SHA" ]]; then
-            printf '%s\n' '::error title=リリース処理を中断しました::main が更新されました。最新の main で prepare_release を有効にして手動実行し直してください。'
-            exit 1
+          if [[ "$remote_sha" == "$GITHUB_SHA" ]]; then
+            printf '%s\n' 'current=true' >> "$GITHUB_OUTPUT"
+          else
+            printf '%s\n' 'current=false' >> "$GITHUB_OUTPUT"
+            printf '%s\n' '::notice title=古いリリース処理をスキップしました::main が更新されました。最新の push の CI 成功後に tagpr を実行します。'
           fi
       - name: tagpr を実行
+        id: tagpr
+        if: steps.release_head.outputs.current == 'true'
         uses: Songmu/tagpr@047aec4b6c0ce166f52958b5a97f5a3d927fd65b # v1.22.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
