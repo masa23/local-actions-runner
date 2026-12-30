@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.4](https://github.com/masa23/local-actions-runner/compare/v0.0.3...v0.0.4) - 2026-12-30
+
+- 終了済み割当の再配送による不要Runner VMの生成を防ぐ by @masa23 in https://github.com/masa23/local-actions-runner/pull/5
+
 ## [v0.0.3](https://github.com/masa23/local-actions-runner/compare/v0.0.2...v0.0.3) - 2026-12-29
 
 - QEMUランナーにジョブ別のVMサイズとメモリ上限を追加 by @masa23 in https://github.com/masa23/local-actions-runner/pull/3
