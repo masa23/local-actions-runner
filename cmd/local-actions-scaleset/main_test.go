@@ -218,8 +218,10 @@ func TestScalePollsWhileWaitingForSlotAndAcquiresUnderLock(t *testing.T) {
 case "$1" in
 api)
 	[ "$2" = --hostname ] && [ "$3" = github.com ] || exit 1
-	printf '%s
-' owner/repo
+	case "$4" in
+	*/actions/runs/*) printf '%s\n' '{"status":"queued","head_repository":{"full_name":"owner/repo"}}' ;;
+	*) printf '%s\n' owner/repo ;;
+	esac
 	;;
 auth)
 	[ "$2" = token ] && [ "$3" = --hostname ] && [ "$4" = github.com ] || exit 1
@@ -435,28 +437,28 @@ func TestMessageAcknowledgmentWaitsForEveryRequest(t *testing.T) {
 	}
 }
 
-func TestZeroAssignmentsDoNotExpireAnUnclaimedOffer(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := &scaler{workers: []*worker{{
-		offerID: jobIdentity{requestID: 11},
-		cancel:  cancel,
-		done:    make(chan error),
-	}}}
-	if err := s.Scale(ctx, &scaleset.RunnerScaleSetMessage{
-		Statistics: &scaleset.RunnerScaleSetStatistic{},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !s.workers[0].idleSince.IsZero() {
-		t.Fatal("zero assigned jobs started the idle timer before acquisition")
-	}
-	s.workers[0].idleSince = time.Now().Add(-2 * time.Minute)
-	if err := s.Scale(ctx, nil); err != nil {
-		t.Fatal(err)
-	}
-	if ctx.Err() != nil {
-		t.Fatal("idle timeout canceled a worker that was waiting for the runner slot")
+func TestAggregateStatisticsDoNotStopIndividualRunners(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		s := &scaler{workers: []*worker{{
+			offerID:  jobIdentity{requestID: 11},
+			prepared: prepared,
+			cancel:   cancel,
+			done:     make(chan error),
+		}}}
+		for _, message := range []*scaleset.RunnerScaleSetMessage{
+			{Statistics: &scaleset.RunnerScaleSetStatistic{}},
+			nil,
+			{Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 20}},
+		} {
+			if err := s.Scale(ctx, message); err != nil {
+				t.Fatal(err)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("aggregate statistics canceled an individual runner (prepared=%t)", prepared)
+			}
+		}
+		cancel()
 	}
 }
 

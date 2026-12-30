@@ -259,9 +259,6 @@ func listen(ctx context.Context, repo, name, labels string, s *scaler) error {
 	s.session = session
 	s.sessionCtx = sessionCtx
 	s.offers = nil
-	for _, worker := range s.workers {
-		worker.idleSince = time.Time{}
-	}
 	return s.poll(ctx, name)
 }
 
@@ -306,7 +303,6 @@ type worker struct {
 	started     bool
 	cancel      context.CancelFunc
 	done        <-chan error
-	idleSince   time.Time
 	finishTimer *time.Timer
 }
 
@@ -342,11 +338,6 @@ func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMess
 	}
 	if err := s.observeWorkers(message); err != nil {
 		return err
-	}
-	for _, worker := range s.workers {
-		if worker.prepared && !worker.idleSince.IsZero() && time.Since(worker.idleSince) >= 90*time.Second {
-			worker.cancel()
-		}
 	}
 	limit := max(1, s.config.MaxConcurrentJobs)
 	if len(s.workers) >= limit {
@@ -400,7 +391,7 @@ func (s *scaler) observeWorker(w *worker, message *scaleset.RunnerScaleSetMessag
 	s.rememberAcquisition(w)
 	select {
 	case <-w.jitReady:
-		// JIT readiness affects VM timeouts, not acknowledgment of the job.
+		// JIT readiness does not acknowledge the offered job.
 		w.jitReady = nil
 		w.prepared = true
 	default:
@@ -486,13 +477,6 @@ func (s *scaler) observeJobEvents(w *worker, message *scaleset.RunnerScaleSetMes
 			// This assignment ended without ever starting on this worker.
 			w.cancel()
 			break
-		}
-	}
-	if stats := message.Statistics; stats != nil && w.prepared {
-		if stats.TotalAssignedJobs > 0 || stats.TotalRunningJobs > 0 {
-			w.idleSince = time.Time{}
-		} else if w.idleSince.IsZero() {
-			w.idleSince = time.Now()
 		}
 	}
 }
@@ -758,17 +742,12 @@ func (s provisioner) runWorker(ctx, pendingCtx context.Context, name string,
 		}
 		return err
 	}
-	head, err := s.config.ghOutput(pendingCtx, "api", "--hostname", "github.com",
-		fmt.Sprintf("repos/%s/actions/runs/%d", s.repo, offer.workflowRunID), "--jq", ".head_repository.full_name")
+	err = s.checkOffer(pendingCtx, offer)
 	if pendingCtx.Err() != nil {
 		return errOfferInterrupted
 	}
 	if err != nil {
-		return fmt.Errorf("check workflow source: %w", err)
-	}
-	if !strings.EqualFold(head, s.repo) {
-		log.Printf("%s: skipping run %d from a different repository", s.repo, offer.workflowRunID)
-		return errOfferUnavailable
+		return err
 	}
 
 	// Obtain fresh credentials after a potentially long wait for the shared slot.
@@ -816,12 +795,23 @@ func (s provisioner) runWorker(ctx, pendingCtx context.Context, name string,
 			s.repo, s.setID, s.config.Resources.VCPUs, s.config.Resources.MemoryMiB, name, slot.index,
 			slot.usedSlots, s.pool.policy.MaxConcurrentJobs, slot.usedMemoryMiB, s.pool.policy.MemoryMiB)
 	}
-	if err := s.config.runVM(ctx, s.repo, jit.EncodedJITConfig, slot); err != nil {
+	vmCtx, stopVM := context.WithCancel(ctx)
+	defer stopVM()
+	watchCtx, stopWatching := context.WithCancel(vmCtx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		s.watchRunner(watchCtx, name, stopVM)
+	}()
+	vmErr := s.config.runVM(vmCtx, s.repo, jit.EncodedJITConfig, slot)
+	stopWatching()
+	<-watchDone
+	if vmErr != nil {
 		s.removeAbortedRunner(client, name)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return err
+		return vmErr
 	}
 	return nil
 }
