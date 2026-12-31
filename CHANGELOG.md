@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.5](https://github.com/masa23/local-actions-runner/compare/v0.0.4...v0.0.5) - 2026-12-30
+
+- tagprをarcmilterと同じmain更新時の自動実行に合わせる by @masa23 in https://github.com/masa23/local-actions-runner/pull/7
+
 ## [v0.0.4](https://github.com/masa23/local-actions-runner/compare/v0.0.3...v0.0.4) - 2026-12-30
 
 - 終了済み割当の再配送による不要Runner VMの生成を防ぐ by @masa23 in https://github.com/masa23/local-actions-runner/pull/5
